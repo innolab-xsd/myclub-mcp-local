@@ -45,7 +45,9 @@ class Service:
             self.authorize(p, 'myclub:read')
             events = [asdict(e) for e in await self.adapter.events(p.user_id, member, first, last)]
             complete = getattr(self.adapter, 'listing_complete', False)
-            return {'events': events, 'complete': complete, 'notice': None if complete else 'Partial/experimental listing: page exhaustion and events without attendance controls are not yet verified. Do not describe this as the complete schedule.'}
+            warnings = list(getattr(self.adapter, 'listing_warnings', []))
+            return {'events': events, 'complete': complete, 'warnings': warnings,
+                    'notice': None if complete else 'Partial/experimental listing: the full schedule could not be verified. Do not describe this as complete.'}
 
     def operation(self, p: Principal, operation_id: str, *, owner_only: bool = False):
         row = self.store.db.execute("SELECT * FROM operations WHERE id=? AND user=?", (operation_id, p.user_id)).fetchone()

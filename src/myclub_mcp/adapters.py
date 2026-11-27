@@ -3,13 +3,127 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from .domain import DomainError, Event, LoginRequired, Member
+from .errors import AppError
 from .store import Store
+
+
+def _minutes(value: str) -> int:
+    hour, minute = map(int, value.split(':'))
+    return hour * 60 + minute
+
+
+def _timezone_offset(text: str) -> str:
+    match = re.search(r'GMT([+-])(\d{1,2})(?::?(\d{2}))?', text)
+    if not match:
+        return '+02:00'
+    sign, hours, minutes = match.group(1), match.group(2).zfill(2), (match.group(3) or '00')
+    return f'{sign}{hours}:{minutes}'
+
+
+def _event_from_row(row: dict, first: date, last: date) -> Event | None:
+    if row.get('error'):
+        raise DomainError(str(row['error']))
+    text = row.get('text') or ''
+    lines = [re.sub(r'[\uf000-\uf8ff]', '', line).strip() for line in text.replace('\t', '\n').splitlines() if line.strip()]
+    joined = ' '.join(lines)
+    m = re.search(r'\b(?:ma|ti|ke|to|pe|la|su)\s+(\d{1,2})\.(\d{1,2})\.', joined, re.IGNORECASE)
+    if not m:
+        raise DomainError('Event card boundary not recognized.')
+    day, month = int(m.group(1)), int(m.group(2))
+    times = re.findall(r'\b(\d{1,2}:\d{2})(?:\s*[-–]\s*(\d{1,2}:\d{2}))?', joined)
+    if not times:
+        raise DomainError('Event card boundary not recognized.')
+    start, finish = times[0][0], times[0][1] or times[0][0]
+    if _minutes(finish) <= _minutes(start):
+        finish = start
+    candidates = [datetime(year, month, day, *map(int, start.split(':'))) for year in range(first.year, last.year + 2)]
+    on_day = [value for value in candidates if first <= value.date() <= last]
+    offset = _timezone_offset(joined)
+    try:
+        trust = next(datetime.fromisoformat(line) for line in lines if 'GMT' in line and re.search(r'\d{4}', line))
+        today = trust.date()
+        annual = [value for value in candidates if value.date() == today or first <= value.date() <= last]
+        chosen = annual[0] if annual else candidates[0]
+    except (StopIteration, ValueError):
+        chosen = on_day[0] if on_day else candidates[0]
+    if chosen.date() > last or chosen.date() < first:
+        return None
+    starts = chosen.strftime('%Y-%m-%dT%H:%M:00') + offset
+    ends = chosen.replace(hour=int(finish.split(':')[0]), minute=int(finish.split(':')[1])).strftime('%Y-%m-%dT%H:%M:00') + offset
+    idx = next((i for i, line in enumerate(lines) if re.search(r'\bPPJ\b', line)), None)
+    if idx is None or idx == 0 or idx + 1 >= len(lines):
+        raise AppError('PAGE_UNSUPPORTED', 'Could not establish a complete training list.', next='Retry once; report the affected page if it persists.')
+    name, location = lines[idx - 1], lines[idx + 1]
+    if row.get('activeYes') and row.get('activeNo'):
+        raise DomainError('Conflicting attendance indicators.')
+    eid = row.get('id') or joined
+    attendance = 'yes' if row.get('activeYes') else 'no' if row.get('activeNo') else 'unanswered'
+    deadline_match = re.search(r'Ilmoittautuminen päättyy\s*(\d{1,2}\.\d{1,2}\.\d{4}\s+\d{1,2}:\d{2})', joined)
+    deadline = None
+    if deadline_match:
+        deadline = datetime.strptime(deadline_match[1], '%d.%m.%Y %H:%M').strftime('%Y-%m-%dT%H:%M:00') + offset
+    opened = bool(row.get('yes') and row.get('no') and 'Ilmoittautuminen päättynyt' not in joined)
+    return Event(str(eid), '', name, starts, ends, location, attendance, opened, deadline)
+
+
+def classify_card(row: dict, first: date, last: date) -> list[dict]:
+    try:
+        event = _event_from_row(row, first, last)
+    except DomainError as exc:
+        return [{'event': None, 'warning': {'card_id': row.get('id'), 'reason': str(exc)}}]
+    return [{'event': event, 'warning': None}] if event else []
+
+
+@dataclass
+class EventsListing:
+    events: list[Event] = field(default_factory=list)
+    warnings: list[dict] = field(default_factory=list)
+    complete: bool = False
+    notice: str = ''
+
+
+def summarize_cards(rows: list[dict], first: date, last: date) -> EventsListing:
+    listing = EventsListing()
+    saw_after = False
+    for row in rows:
+        text = row.get('text') or ''
+        for parsed in classify_card(row, first, last):
+            if parsed['event'] is not None:
+                listing.events.append(parsed['event'])
+            elif parsed['warning']:
+                listing.warnings.append(parsed['warning'])
+        m = re.search(r'\b(?:ma|ti|ke|to|pe|la|su)\s+(\d{1,2})\.(\d{1,2})\.', text, re.IGNORECASE)
+        if m:
+            for year in range(first.year, last.year + 2):
+                try:
+                    if datetime(year, int(m.group(2)), int(m.group(1))).date() > last:
+                        saw_after = True
+                        break
+                except ValueError:
+                    pass
+    listing.complete = saw_after and not listing.warnings
+    listing.notice = '' if listing.complete else 'Results may be partial. The full schedule could not be verified.'
+    return listing
+
+
+def parse_member_rows(rows: list[dict]) -> list[Member]:
+    members = []
+    for row in rows:
+        parsed = urlsplit(row.get('href') or '')
+        values = parse_qs(parsed.query)
+        identifier = (values.get('id') or [None])[0]
+        if identifier and parsed.hostname in (None, 'ppj.myclub.fi'):
+            members.append(Member(str(identifier), (row.get('name') or '').strip()))
+    names = [m.name for m in members]
+    if not members or len(set(names)) != len(names):
+        raise AppError('MEMBER_NOT_UNIQUE', 'No PPJ members could be verified.', next='Reconnect myClub, then list members again.')
+    return members
 
 
 class DemoAdapter:
@@ -106,9 +220,11 @@ MEMBER_MENU_SCRIPT = r'''selector => {
 class PlaywrightAdapter:
     listing_complete = False
     """Experimental PPJ DOM adapter. Live writes disabled until operator validates it."""
-    def __init__(self,store: Store,*,live_writes: bool=False,headed_login: bool=False):
+    def __init__(self,store: Store,*,live_writes: bool=False,headed_login: bool=False,runtime=None):
         self.store,self.live_writes=store,live_writes
         self.headed_login=headed_login
+        self.runtime_config=runtime
+        self.listing_warnings: list[dict]=[]
         self.runtime=None
         self.browser=None
         self.login_browser=None
@@ -168,26 +284,27 @@ class PlaywrightAdapter:
         return page.locator(MEMBER_TOGGLE_SELECTOR).nth(result['indices'][0])
 
     async def _members(self,page):
-        menu=await self._signed_in(page)
-        await menu.click()
         try:
-            dropdown=menu.locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' dropdown ')][1]")
-            anchors=dropdown.locator('a[href*="/flow/select_account?"]')
-            await anchors.first.wait_for(state='visible')
-            rows=await anchors.evaluate_all("els => els.map(a=>({name:a.innerText,href:a.getAttribute('href')}))")
-            members=[]
-            for row in rows:
-                match=re.search(r'[?&]id=(\d+)',row['href'])
-                parsed=urlsplit(row['href'])
-                if match and parsed.hostname in (None,'ppj.myclub.fi'):
-                    members.append(Member(match.group(1),row['name'].strip()))
-            if len({m.name for m in members}) != len(members):
-                raise DomainError('Duplicate member names are unsupported until selected numeric identity can be verified.')
-            if not members:
-                raise DomainError('No PPJ members could be verified.')
-            return members
-        finally:
+            menu=await self._signed_in(page)
             await menu.click()
+            try:
+                dropdown=menu.locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' dropdown ')][1]")
+                anchors=dropdown.locator('a[href*="/flow/select_account?"]')
+                await anchors.first.wait_for(state='visible')
+                rows=await anchors.evaluate_all("els => els.map(a=>({name:a.innerText,href:a.getAttribute('href')}))")
+                if rows:
+                    return parse_member_rows(rows)
+            finally:
+                await menu.click()
+        except LoginRequired:
+            raise
+        except Exception:
+            pass
+        links=await page.eval_on_selector_all('a[href*="select_account"]','els => els.map(e => ({name: e.textContent.trim(), href: e.getAttribute("href")}))')
+        members=parse_member_rows(links)
+        if len(members)==1:
+            return members
+        raise AppError('MEMBER_NOT_UNIQUE','Member menu could not be verified.',next='Reconnect myClub, then list members again.')
 
     async def _select(self,page,member):
         if not re.fullmatch(r"[0-9]+", member):
@@ -264,7 +381,7 @@ class PlaywrightAdapter:
         try: return await self._members(page)
         finally: await context.close()
 
-    async def _cards(self,page,member,first,last):
+    async def _cards(self,page,member,first,last) -> EventsListing:
         # PPJ loads additional cards as the list scrolls. Require a stable bottom before
         # returning; cap work rather than silently claiming a complete partial list.
         seen=None
@@ -272,19 +389,24 @@ class PlaywrightAdapter:
             rows=await page.evaluate(CARD_SCRIPT)
             ids=tuple(r['id'] for r in rows)
             if ids and ids==seen:
-                return [e for r in rows if (e:=self._parse(r,member,first,last)) is not None]
+                listing=summarize_cards(rows,first,last)
+                # Pure parsing does not know the member id; bind it before the service compares identities.
+                listing.events=[replace(event,member_id=member) for event in listing.events]
+                return listing
             seen=ids
             await page.evaluate('() => window.scrollTo(0, document.body.scrollHeight)')
             await page.wait_for_timeout(600)
-        raise DomainError('Could not establish a complete training list. Narrow the date range or inspect myClub manually.')
+        raise AppError('PAGE_UNSUPPORTED','Could not establish a complete training list. Narrow the date range or inspect myClub manually.',next='Retry once; if it persists, report the affected page.')
 
     async def events(self,user,member,start,end):
         context,page=await self._open(user)
         try:
             await self._select(page,member)
-            result=await self._cards(page,member,start,end)
+            listing=await self._cards(page,member,start,end)
+            self.listing_complete=listing.complete
+            self.listing_warnings=listing.warnings
             await self._refresh_state(user,context)
-            return result
+            return listing.events
         finally: await context.close()
 
     async def event(self,user,member,event):
@@ -294,20 +416,22 @@ class PlaywrightAdapter:
         today=datetime.now(ZoneInfo('Europe/Helsinki')).date()
         matches=[e for e in await self.events(user,member,today,today+timedelta(days=30)) if e.id==event]
         if len(matches)!=1:
-            raise DomainError('Training not found in the next 31 days for this member.')
+            raise AppError('CONNECTION_CHANGED','Training not found in the next 31 days for this member.',next='List events again and use the new event id.')
         return matches[0]
 
     async def submit(self,user,member,event,target,expected=None):
         if not re.fullmatch(r"[0-9]+", event) or target not in ("yes", "no"):
             raise DomainError("Invalid PPJ event or target.")
-        if not self.live_writes:
+        writes = self.runtime_config.live_writes if self.runtime_config is not None else self.live_writes
+        if not writes:
             raise DomainError('Live writes are disabled until the PPJ adapter passes deployment acceptance.')
         context,page=await self._open(user)
         try:
             await self._select(page,member)
-            await self._cards(page,member,datetime.now(ZoneInfo('Europe/Helsinki')).date(),datetime.now(ZoneInfo('Europe/Helsinki')).date()+timedelta(days=30))
             today=datetime.now(ZoneInfo('Europe/Helsinki')).date()
-            latest=[e for r in await page.evaluate(CARD_SCRIPT) if (e:=self._parse(r,member,today,today+timedelta(days=30))) is not None and e.id==event]
+            await self._cards(page,member,today,today+timedelta(days=30))
+            listing=summarize_cards(await page.evaluate(CARD_SCRIPT),today,today+timedelta(days=30))
+            latest=[replace(e,member_id=member) for e in listing.events if e.id==event]
             if len(latest)!=1 or expected is None or latest[0].fingerprint()!=expected.fingerprint() or not latest[0].registration_open:
                 raise DomainError('Training changed immediately before submission. No click performed.')
             label='Osallistun' if target=='yes' else 'En osallistu'
