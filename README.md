@@ -313,3 +313,16 @@ peers, untrusted/null origins, cross-site fetch metadata and forwarding headers.
 Do not expose it using a tunnel, reverse proxy, LAN bind or container port publishing.
 All local clients share the single `opencode-local` grant; per-client OAuth consent
 and multi-user isolation must be validated through live mode separately.
+
+## Local dev auto-confirm
+
+Run `python -m myclub_mcp.local --enable-writes --auto-confirm`. This exposes `commit_attendance_change` and skips the second click. Local only; never use for live.
+
+## Recovering from failures
+
+Errors return a JSON `code` and `next`. `UNKNOWN_RESULT` means call `reconcile_operation`; `WRITES_DISABLED` means enable writes in `/account`; an expired preview must be prepared again with the same `request_key`.
+
+## Restarting
+
+Portal sign-in survives a restart (server-side sessions). The one-time `/local/bootstrap` link is only needed for a new browser, not after a restart.
+

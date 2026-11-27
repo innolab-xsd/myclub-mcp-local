@@ -194,3 +194,10 @@ def test_account_shows_write_toggle_and_pending(tmp_path):
         assert 'Writing to myClub is' in html
         assert 'Confirm now' in html or 'No pending confirmations' in html
 
+
+def test_page_referrer_policy_is_no_referrer(tmp_path):
+    s = make_local(tmp_path)
+    with local_client(create_app(s, adapter_factory=DemoAdapter)) as c:
+        assert c.get('/').headers['referrer-policy'] == 'no-referrer'
+
+

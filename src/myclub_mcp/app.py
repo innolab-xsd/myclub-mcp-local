@@ -35,7 +35,7 @@ def page(title: str,body: str,nonce: str | None=None,*,status_code: int=200):
     nonce=nonce or secrets.token_urlsafe(16)
     return HTMLResponse(f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)}</title>
     <style nonce="{nonce}">body{{font:17px system-ui;max-width:760px;margin:24px auto;padding:0 16px;color:#142b38}}button,input{{font:inherit;padding:12px;margin:5px 0}}button{{background:#126664;color:white;border:0;border-radius:6px;cursor:pointer}}a{{color:#126664}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}label{{display:block}}img{{max-width:100%;border:1px solid #aaa}}.notice{{padding:12px;background:#fff1ce}}dt{{font-weight:bold}}dd{{margin:0 0 12px}}</style>
-    <h1>{html.escape(title)}</h1>{body}</html>''',status_code=status_code,headers={'Cache-Control':'no-store','Referrer-Policy':'same-origin',
+    <h1>{html.escape(title)}</h1>{body}</html>''',status_code=status_code,headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer',
     'Content-Security-Policy':f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",'X-Content-Type-Options':'nosniff'})
 
 
@@ -65,6 +65,7 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
     def actor(): return principal(get_access_token())
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @tool_errors
     async def get_connection_status() -> dict:
         """Use to check whether the caller has connected myClub. The portal is for human login only."""
         p=actor(); service.authorize(p,'myclub:read')
@@ -72,42 +73,56 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
                 'note':'A saved session is not proof that myClub still accepts it; the next query checks live authentication.'}
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @tool_errors
     async def list_members() -> list[dict]:
         """List the PPJ members available in the caller's connected parent account."""
         return await service.members(actor())
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @tool_errors
     async def list_events(member_id: str,start_date: str,end_date: str) -> dict:
         """List PPJ training events for one member and an inclusive YYYY-MM-DD range, at most 31 days. Times include Europe/Helsinki offsets. Non-training activities are excluded. If complete=false, explicitly warn the user that results are partial."""
         return await service.events(actor(),member_id,start_date,end_date)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,idempotentHint=True))
+    @tool_errors
     async def prepare_attendance_change(member_id: str,event_id: str,target: str,request_key: str) -> dict:
         """Prepare ONE training attendance change (target yes/no). Use a stable request_key for retries. Returns a human confirmation URL, never confirmation itself. No myClub write occurs here."""
         return await service.prepare(actor(),member_id,event_id,target,request_key)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @tool_errors
     async def get_operation_status(operation_id: str) -> dict:
         """Read the requesting client's operation status. Only succeeded is verified completion."""
         p=actor(); service.authorize(p,'myclub:read')
         return service.result(service.operation(p,operation_id))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @tool_errors
     async def reconcile_operation(operation_id: str) -> dict:
         """Read myClub again for an unknown operation. Does not resubmit or change attendance."""
         return await service.reconcile(actor(),operation_id)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=True,idempotentHint=True))
+    @tool_errors
     async def disconnect_myclub() -> dict:
         """Disconnect myClub and delete this user's stored browser session. Does not change any attendance."""
         return await service.disconnect(actor())
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=True,idempotentHint=True))
+    @tool_errors
     async def revoke_this_client() -> dict:
         """Revoke THIS chat client's access to the service immediately; all its tokens are then rejected. Reconnection requires account-portal approval."""
         p=actor(); service.authorize(p,'myclub:read')
         async with service.lock(p.user_id): store.revoke(p.user_id,p.client_id)
         return {'revoked':True}
+
+    if s.mode=='local' and s.auto_confirm:
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=True,idempotentHint=True))
+        @tool_errors
+        async def commit_attendance_change(member_id: str,event_id: str,target: str,request_key: str) -> dict:
+            """Local dev only: prepare AND confirm one attendance change without a second human click. Never available in live mode."""
+            return await service.commit(actor(),member_id,event_id,target,request_key)
 
     SESSION_TTL=30*24*3600 if s.mode=='local' else 3600
 
@@ -318,6 +333,9 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         return RedirectResponse('/account',303)
 
     async def error(request,exc):
+        if isinstance(exc,AppError):
+            extra=f'<p>Next: {html.escape(exc.next)}</p>' if exc.next else ''
+            return page('Action could not complete',f'<p>{html.escape(exc.message)}</p>{extra}<p><a href="/account">Open account portal</a></p>',status_code=400)
         return page('Action could not complete','<p>'+html.escape(str(exc))+'</p><p><a href="/account">Open account portal</a></p>',status_code=400) if isinstance(exc,DomainError) else page('Service error','<p>The request could not complete. No success is implied. Check the operation status before trying another change.</p>')
 
     mcp_app=mcp.streamable_http_app()
