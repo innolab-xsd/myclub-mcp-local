@@ -103,3 +103,56 @@ async def test_serial_writes(rig):
     results=await asyncio.gather(s.confirm(p,first['operation_id']),s.confirm(p,second['operation_id']))
     assert [r['status'] for r in results]==['succeeded','failed']
     assert a.submissions==1
+
+
+def with_runtime(service, **kwargs):
+    from myclub_mcp.runtime import RuntimeConfig
+    service.runtime = RuntimeConfig(service.store, **kwargs)
+    return service.runtime
+
+
+def test_prepare_uses_runtime_ttl(rig):
+    service, adapter, p = rig
+    runtime = with_runtime(service, live_writes=True, preview_ttl_seconds=120)
+    result = asyncio.run(service.prepare(p, 'demo-member', 'demo-training', 'yes', 'ttl-key'))
+    assert result['status'] in ('pending', 'succeeded')
+    assert result['seconds_remaining'] <= 120
+    assert runtime.preview_ttl_seconds == 120
+
+
+def test_prepare_rebuilds_expired_same_key_in_place(rig):
+    service, adapter, p = rig
+    with_runtime(service, live_writes=True, preview_ttl_seconds=60)
+    first = asyncio.run(service.prepare(p, 'demo-member', 'demo-training', 'yes', 'reuse'))
+    service.store.db.execute("UPDATE operations SET expires=?,status='failed' WHERE id=?", (0, first['operation_id']))
+    service.store.db.commit()
+    second = asyncio.run(service.prepare(p, 'demo-member', 'demo-training', 'yes', 'reuse'))
+    assert second['operation_id'] != first['operation_id']
+    assert second['status'] == 'pending'
+    count = service.store.db.execute("SELECT COUNT(*) AS c FROM operations WHERE request_key='reuse'").fetchone()['c']
+    assert count == 1
+
+
+def test_prepare_returns_unknown_result_for_unknown(rig):
+    from myclub_mcp.errors import AppError
+    service, adapter, p = rig
+    with_runtime(service, live_writes=True)
+    first = asyncio.run(service.prepare(p, 'demo-member', 'demo-training', 'yes', 'unk'))
+    service.store.db.execute("UPDATE operations SET status='unknown' WHERE id=?", (first['operation_id'],))
+    service.store.db.commit()
+    try:
+        asyncio.run(service.prepare(p, 'demo-member', 'demo-training', 'yes', 'unk'))
+    except AppError as exc:
+        assert exc.code == 'UNKNOWN_RESULT'
+    else:
+        raise AssertionError('expected AppError')
+
+
+def test_commit_prepare_then_confirm_and_mark_detail(rig):
+    service, adapter, p = rig
+    with_runtime(service, live_writes=True)
+    result = asyncio.run(service.commit(p, 'demo-member', 'demo-training', 'yes', 'auto-1'))
+    assert result['status'] == 'succeeded'
+    row = service.store.db.execute('SELECT detail FROM operations WHERE id=?', (result['operation_id'],)).fetchone()
+    assert '[auto-confirmed (local dev)]' in row['detail']
+

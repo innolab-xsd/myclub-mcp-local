@@ -42,9 +42,11 @@ def main(argv=None):
     parser.add_argument('--state-dir',type=Path,default=default_state_dir())
     parser.add_argument('--port',type=int,default=8765)
     parser.add_argument('--enable-writes',action='store_true',help='Explicitly enable real myClub attendance changes; human browser confirmation is still required.')
+    parser.add_argument('--auto-confirm',action='store_true',help='Local dev only: let the MCP tool prepare and confirm immediately. Requires --enable-writes.')
     parser.add_argument('--opencode',action='store_true',help='Launch installed OpenCode with the saved MCP bearer token in its environment; server must already be running.')
     args=parser.parse_args(argv)
     if not 1024<=args.port<=65535: parser.error('--port must be 1024–65535')
+    if args.auto_confirm and not args.enable_writes: parser.error('--auto-confirm requires --enable-writes')
     state=args.state_dir.expanduser().resolve()
     creds=load_secrets(state)
     env=os.environ.copy()
@@ -58,9 +60,11 @@ def main(argv=None):
     env.update({'APP_MODE':'local','PUBLIC_URL':f'http://127.0.0.1:{args.port}',
         'DB_PATH':str(state/'myclub.sqlite'),'STATE_ENCRYPTION_KEY':creds['encryption_key'],
         'SESSION_SECRET':creds['session_secret'],'MYCLUB_MCP_TOKEN':creds['mcp_token'],
-        'LIVE_WRITES_ENABLED':'true' if args.enable_writes else 'false','LOCAL_HEADED_LOGIN':'true'})
+        'LIVE_WRITES_ENABLED':'true' if args.enable_writes else 'false','LOCAL_HEADED_LOGIN':'true',
+        'LOCAL_AUTO_CONFIRM':'true' if args.auto_confirm else 'false'})
     os.environ.update(env)
     print('Local real-myClub validation; writes '+('ENABLED (browser confirmation required).' if args.enable_writes else 'DISABLED.'),flush=True)
+    if args.auto_confirm: print('AUTO-CONFIRM ENABLED: MCP may change attendance without a second human click. Local dev only.',flush=True)
     print('State directory: '+str(state)+'; preserve secrets.json to keep saved sessions readable.',flush=True)
     from .app import main as run
     run()

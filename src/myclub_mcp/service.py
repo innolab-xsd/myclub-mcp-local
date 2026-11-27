@@ -8,14 +8,21 @@ from dataclasses import asdict
 from typing import Callable
 
 from .domain import ClubAdapter, DomainError, Event, Principal, checked_range, utc_now
+from .errors import AppError
 from .store import Store
 
 
 class Service:
-    def __init__(self, store: Store, adapter: ClubAdapter, base_url: str, *, clock: Callable = utc_now, ttl: int = 600):
+    def __init__(self, store: Store, adapter: ClubAdapter, base_url: str, *, clock: Callable = utc_now, ttl: int = 600, runtime=None):
         self.store, self.adapter, self.base_url = store, adapter, base_url.rstrip('/')
-        self.clock, self.ttl = clock, ttl
+        self.clock, self.ttl, self.runtime = clock, ttl, runtime
         self.locks: dict[str, asyncio.Lock] = {}
+
+    def _ttl(self) -> int:
+        return self.runtime.preview_ttl_seconds if self.runtime is not None else self.ttl
+
+    def _writes_enabled(self) -> bool:
+        return self.runtime.live_writes if self.runtime is not None else bool(getattr(self.adapter, 'live_writes', True))
 
     def lock(self, user: str) -> asyncio.Lock:
         return self.locks.setdefault(user, asyncio.Lock())
@@ -47,8 +54,10 @@ class Service:
         return row
 
     def result(self, row):
+        now = self.clock()
         return {'operation_id': row['id'], 'status': row['status'], 'detail': row['detail'],
                 'preview': json.loads(row['preview']), 'expires_at': row['expires'],
+                'seconds_remaining': max(0, int(row['expires'] - now)),
                 'observed': json.loads(row['observed']) if row['observed'] else None}
 
     async def prepare(self, p: Principal, member: str, event_id: str, target: str, request_key: str):
@@ -58,19 +67,30 @@ class Service:
         async with self.lock(p.user_id):
             self.authorize(p, 'myclub:write')
             old = self.store.db.execute("SELECT * FROM operations WHERE user=? AND client=? AND request_key=?", (p.user_id,p.client_id,request_key)).fetchone()
+            rebuild = None
             if old:
                 if (old['member'],old['event'],old['target']) != (member,event_id,target):
-                    raise DomainError("request_key was already used for a different action.")
-                return self.with_url(old)
+                    raise AppError('REQUEST_KEY_CONFLICT', 'request_key was already used for a different action.',
+                                   next='Use a new request_key for a different action.')
+                if old['status'] == 'succeeded':
+                    return self.with_url(old)
+                if old['status'] in ('unknown', 'executing'):
+                    raise AppError('UNKNOWN_RESULT', 'An earlier operation has an unknown result.',
+                                   next='Call reconcile_operation before preparing another change.')
+                if old['status'] == 'pending' and self.clock() < old['expires']:
+                    return self.with_url(old)
+                rebuild = old['id']
             unresolved = self.store.db.execute("SELECT 1 FROM operations WHERE user=? AND status IN ('unknown','executing')", (p.user_id,)).fetchone()
             if unresolved:
-                raise DomainError("An earlier operation has an unknown result. Reconcile it before preparing another change.")
+                raise AppError('UNKNOWN_RESULT', 'An earlier operation has an unknown result. Reconcile it before preparing another change.',
+                               next='Call reconcile_operation before preparing another change.')
             members = await self.adapter.members(p.user_id)
             member_names = [m.name for m in members if m.id == member]
             if len(member_names) != 1:
                 raise DomainError('Member could not be uniquely verified.')
-            if getattr(self.adapter, 'live_writes', True) is False:
-                raise DomainError('Live writes are disabled pending PPJ adapter acceptance.')
+            if not self._writes_enabled():
+                raise AppError('WRITES_DISABLED', 'Live writes are disabled pending PPJ adapter acceptance.',
+                               next='Enable writes in /account or ask the operator.')
             event = await self.adapter.event(p.user_id,member,event_id)
             self._identity(event,member,event_id)
             if not event.registration_open and event.attendance != target:
@@ -79,11 +99,19 @@ class Service:
             if not connection:
                 raise DomainError("Connect myClub first.")
             oid, now = secrets.token_urlsafe(24), self.clock()
+            ttl = self._ttl()
             preview = asdict(event) | {'member_name': member_names[0], 'target': target}
             status = 'succeeded' if event.attendance == target else 'pending'
             detail = 'Already in the requested state; no change made.' if status == 'succeeded' else 'Awaiting the account owner’s browser confirmation.'
-            self.store.db.execute("""INSERT INTO operations(id,user,client,request_key,member,event,target,preview,fingerprint,connection_version,created,expires,status,detail)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (oid,p.user_id,p.client_id,request_key,member,event_id,target,json.dumps(preview),event.fingerprint(),connection['version'],now,now+self.ttl,status,detail))
+            if rebuild is not None:
+                self.store.db.execute("""UPDATE operations SET id=?,preview=?,fingerprint=?,connection_version=?,created=?,expires=?,status=?,detail=?,observed=NULL
+                    WHERE user=? AND client=? AND request_key=?""",
+                    (oid, json.dumps(preview), event.fingerprint(), connection['version'], now, now+ttl, status, detail,
+                     p.user_id, p.client_id, request_key))
+            else:
+                self.store.db.execute("""INSERT INTO operations(id,user,client,request_key,member,event,target,preview,fingerprint,connection_version,created,expires,status,detail)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (oid,p.user_id,p.client_id,request_key,member,event_id,target,json.dumps(preview),event.fingerprint(),connection['version'],now,now+ttl,status,detail))
             return self.with_url(self.operation(p,oid))
 
     def with_url(self,row):
@@ -147,6 +175,17 @@ class Service:
     def _finish(self,oid,status,detail,observed: Event | None=None):
         self.store.db.execute("UPDATE operations SET status=?,detail=?,observed=? WHERE id=?",(status,detail,json.dumps(asdict(observed)) if observed else None,oid))
         return self.result(self.store.db.execute("SELECT * FROM operations WHERE id=?",(oid,)).fetchone())
+
+    async def commit(self, p: Principal, member: str, event_id: str, target: str, request_key: str):
+        """Local-dev only: prepare and immediately confirm, reusing confirm's safety checks."""
+        result = await self.prepare(p, member, event_id, target, request_key)
+        if result['status'] != 'pending':
+            return result
+        await self.confirm(p, result['operation_id'])
+        self.store.db.execute("UPDATE operations SET detail=detail||' [auto-confirmed (local dev)]' WHERE id=?",
+                              (result['operation_id'],))
+        self.store.db.commit()
+        return self.result(self.operation(p, result['operation_id'], owner_only=True))
 
     async def reconcile(self,p: Principal,oid: str):
         self.authorize(p,'myclub:read')
