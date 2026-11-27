@@ -159,3 +159,38 @@ def test_opencode_launcher_receives_only_mcp_secret(tmp_path,monkeypatch):
     assert main(['--opencode','--state-dir',str(tmp_path/'local-state')])==7
     assert captured['MYCLUB_MCP_TOKEN']==load_secrets(tmp_path/'local-state')['mcp_token']
     assert not {'STATE_ENCRYPTION_KEY','SESSION_SECRET','OIDC_WEB_CLIENT_SECRET'} & captured.keys()
+
+
+def make_local(tmp_path, **over):
+    values = dict(public_url='http://127.0.0.1:8765', issuer='', jwks_url='', web_client_id='', web_client_secret='',
+                  encryption_key=Fernet.generate_key().decode(), session_secret='s' * 40,
+                  db_path=tmp_path / 'local.sqlite', mode='local', live_writes=True,
+                  local_token='t' * 40, local_headed_login=False)
+    values.update(over)
+    return Settings(**values)
+
+
+def test_portal_session_survives_restart(tmp_path):
+    s = make_local(tmp_path)
+    with local_client(create_app(s, adapter_factory=DemoAdapter)) as c:
+        app = c.app
+        code = csrf(c.get('/local/bootstrap'))
+        r = c.post('/local/bootstrap', data={'csrf': code, 'token': app.state.bootstrap.token},
+                   headers={'origin': s.public_url}, follow_redirects=False)
+        assert r.status_code == 303
+        cookie = c.cookies.get('myclub_portal')
+    with local_client(create_app(s, adapter_factory=DemoAdapter), cookies={'myclub_portal': cookie}) as c2:
+        assert c2.get('/account').status_code == 200
+
+
+def test_account_shows_write_toggle_and_pending(tmp_path):
+    s = make_local(tmp_path)
+    with local_client(create_app(s, adapter_factory=DemoAdapter)) as c:
+        app = c.app
+        code = csrf(c.get('/local/bootstrap'))
+        c.post('/local/bootstrap', data={'csrf': code, 'token': app.state.bootstrap.token},
+               headers={'origin': s.public_url}, follow_redirects=False)
+        html = c.get('/account').text
+        assert 'Writing to myClub is' in html
+        assert 'Confirm now' in html or 'No pending confirmations' in html
+

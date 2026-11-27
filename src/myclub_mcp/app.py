@@ -23,7 +23,10 @@ from starlette.routing import Mount, Route
 from .adapters import DemoAdapter, PlaywrightAdapter
 from .auth import Settings, Verifier, identity, principal
 from .domain import DomainError, Principal
+from .errors import AppError, tool_errors
+from .runtime import RuntimeConfig
 from .service import Service
+from .sessions import SessionStore
 from .store import Store
 from .local_security import Bootstrap, LocalBoundary
 
@@ -40,9 +43,12 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
     s=settings or Settings.from_env()
     s.validate()
     store=Store(s.db_path,s.encryption_key)
-    adapter=adapter_factory(store) if adapter_factory else DemoAdapter(store) if s.mode=='demo' else PlaywrightAdapter(store,live_writes=s.live_writes,headed_login=s.mode=='local' and s.local_headed_login)
-    service=Service(store,adapter,s.public_url)
-    verifier=verifier_factory(s,store) if verifier_factory else Verifier(s,store)
+    runtime=RuntimeConfig(store, live_writes=(s.mode=='demo') or s.live_writes,
+                          preview_ttl_seconds=(1800 if s.mode=='local' else 600), auto_confirm=s.auto_confirm)
+    sessions=SessionStore(store.db, sliding_ttl=(30*24*3600 if s.mode=='local' else 0))
+    adapter=adapter_factory(store) if adapter_factory else DemoAdapter(store) if s.mode=='demo' else PlaywrightAdapter(store,live_writes=s.live_writes,headed_login=s.mode=='local' and s.local_headed_login,runtime=runtime)
+    service=Service(store,adapter,s.public_url,runtime=runtime)
+    verifier=verifier_factory(s,store) if verifier_factory else Verifier(s,store,runtime=runtime)
     oauth=OAuth()
     if s.mode=='live':
         oauth.register('identity',client_id=s.web_client_id,client_secret=s.web_client_secret,
@@ -103,12 +109,23 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         async with service.lock(p.user_id): store.revoke(p.user_id,p.client_id)
         return {'revoked':True}
 
+    SESSION_TTL=30*24*3600 if s.mode=='local' else 3600
+
+    def current_session(request):
+        return sessions.get(request.session.get('sid'))
+
     def web_actor(request: Request):
-        user=request.session.get('user')
-        if not user or user['expires']<=time.time(): raise DomainError('Sign in to the account portal first.')
-        return Principal(user['id'],user['client'],frozenset(user['scopes']))
+        sess=current_session(request)
+        if sess is None: raise AppError('LOGIN_REQUIRED','Sign in to the account portal first.',next='Open /account and sign in.')
+        if s.mode=='local':
+            scopes=frozenset(['myclub:read']+(['myclub:write'] if runtime.live_writes else []))
+        else:
+            scopes=sess.scopes
+        return Principal(sess.user,sess.client,scopes)
 
     def csrf(request):
+        sess=current_session(request)
+        if sess is not None: return sess.csrf
         return request.session.setdefault('csrf',secrets.token_urlsafe(32))
 
     async def form(request):
@@ -116,12 +133,19 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         if request.headers.get('origin')!=s.public_url.rstrip('/'):
             raise DomainError('Invalid request origin.')
         data=await request.form(max_fields=10,max_files=0)
-        expected=request.session.get('csrf')
+        sess=current_session(request)
+        expected=sess.csrf if sess is not None else request.session.get('csrf')
         if not expected or not secrets.compare_digest(str(data.get('csrf','')),expected):
             raise DomainError('Invalid form token.')
         return data
 
     def hidden(request): return f'<input type="hidden" name="csrf" value="{html.escape(csrf(request))}">'
+
+    def start_session(request, *, user, client, scopes, ttl):
+        sess=sessions.create(user,client,scopes,ttl=ttl)
+        request.session.clear()
+        request.session['sid']=sess.id
+        return sess
 
     async def home(request):
         return page('PPJ myClub MCP',f'<p>{"DEMO — synthetic data only." if s.mode=="demo" else "Private PPJ training assistant connector."}</p><p><a href="/account">Account and myClub connection</a></p><p>MCP endpoint: <code>{html.escape(s.resource)}</code></p>')
@@ -134,7 +158,7 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         if s.mode=='local':
             return page('Local portal sign-in','<p>Open the one-time portal link printed in the local server terminal. It expires after ten minutes and can be used once. Restart the server to issue another link; saved myClub state is retained.</p>',status_code=401)
         if s.mode=='demo':
-            request.session['user']={'id':identity('demo','demo-user'),'client':'demo-client','scopes':['myclub:read','myclub:write'],'expires':time.time()+3600}
+            start_session(request,user=identity('demo','demo-user'),client='demo-client',scopes=['myclub:read','myclub:write'],ttl=3600)
             return RedirectResponse(next_path,303)
         return await oauth.identity.authorize_redirect(request,s.public_url+'/auth/callback',resource=s.resource,audience=s.resource)
 
@@ -144,8 +168,9 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         verified=await verifier.verify_token(token.get('access_token',''))
         p=principal(verified)
         # Bind UI to the very same issuer/sub identity as the MCP resource token.
-        request.session['user']={'id':p.user_id,'client':p.client_id,'scopes':list(p.scopes),'expires':min(verified.expires_at,time.time()+3600)}
-        return RedirectResponse(request.session.pop('next','/account'),303)
+        next_path=request.session.pop('next','/account')
+        start_session(request,user=p.user_id,client=p.client_id,scopes=list(p.scopes),ttl=3600)
+        return RedirectResponse(next_path,303)
 
     async def local_bootstrap(request):
         if s.mode!='local': return Response(status_code=404)
@@ -154,8 +179,7 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
             if not bootstrap.consume(str(data.get('token',''))):
                 return page('Local sign-in failed','<p>The one-time link is invalid, expired or already used. Restart the server to issue a new link.</p>',status_code=401)
             request.session.clear()
-            request.session['csrf']=secrets.token_urlsafe(32)
-            request.session['user']={'id':identity('local','local-owner'),'client':'local-portal','scopes':['myclub:read']+(['myclub:write'] if s.live_writes else []),'expires':time.time()+3600}
+            start_session(request,user=identity('local','local-owner'),client='local-portal',scopes=[],ttl=SESSION_TTL)
             return RedirectResponse('/account',303)
         nonce=secrets.token_urlsafe(16)
         body=f'''<p>Allow this browser to access the local myClub portal. This link can be used once.</p>
@@ -164,13 +188,30 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         return page('Local portal sign-in',body,nonce)
 
     async def account(request):
-        if not request.session.get('user'):
+        if current_session(request) is None:
             return RedirectResponse('/auth/login',303)
         p=web_actor(request)
         connected=store.connection(p.user_id) is not None
         blocked=store.db.execute('SELECT client FROM blocked_grants WHERE user=?',(p.user_id,)).fetchall()
         grants=''.join(f'<form method="post" action="/account/restore">{hidden(request)}<input type="hidden" name="client" value="{html.escape(r["client"])}"><button>Allow client {html.escape(r["client"])}</button></form>' for r in blocked)
-        return page('Account',f'<p class="notice">{"DEMO: no real myClub account is used." if s.mode=="demo" else "myClub session stays encrypted on this server. Passwords are not saved."}</p><p>Saved connection: {connected}</p><form method="post" action="/account/connect">{hidden(request)}<button>{"Reconnect" if connected else "Connect myClub"}</button></form><form method="post" action="/account/disconnect">{hidden(request)}<button>Disconnect myClub and erase saved session</button></form>{grants}<form method="post" action="/auth/logout">{hidden(request)}<button>Sign out of this portal</button></form>')
+        toggle=('Writing to myClub is <strong>ENABLED</strong>' if runtime.live_writes else 'Writing to myClub is <strong>DISABLED</strong>')
+        writes=f'<form method="post" action="/account/writes">{hidden(request)}<input type="hidden" name="enabled" value="{"false" if runtime.live_writes else "true"}"><button>{"Disable writes" if runtime.live_writes else "Enable writes (local)"}</button></form>'
+        pending=store.db.execute("SELECT * FROM operations WHERE user=? AND status='pending' ORDER BY created DESC LIMIT 20",(p.user_id,)).fetchall()
+        rows=''.join(f'<li><a href="/operations/{html.escape(r["id"])}">{html.escape(r["request_key"])}</a> — expires in {max(0,int(r["expires"]-time.time()))}s <form method="post" action="/account/confirm">{hidden(request)}<input type="hidden" name="oid" value="{html.escape(r["id"])}"><button>Confirm now</button></form></li>' for r in pending) or '<li>No pending confirmations</li>'
+        history=''.join(f'<li>{html.escape(r["request_key"])}: {html.escape(r["status"])}</li>' for r in store.db.execute("SELECT * FROM operations WHERE user=? AND status!='pending' ORDER BY created DESC LIMIT 10",(p.user_id,)).fetchall())
+        auto='<p class="notice">Auto-confirm is ON (local dev).</p>' if runtime.auto_confirm else ''
+        return page('Account',f'<p class="notice">{"DEMO: no real myClub account is used." if s.mode=="demo" else "myClub session stays encrypted on this server. Passwords are not saved."}</p>{auto}<p>Saved connection: {connected}</p><p>{toggle}</p>{writes}<form method="post" action="/account/connect">{hidden(request)}<button>{"Reconnect" if connected else "Connect myClub"}</button></form><form method="post" action="/account/disconnect">{hidden(request)}<button>Disconnect myClub and erase saved session</button></form>{grants}<h2>Pending confirmations</h2><ul>{rows}</ul><h2>Recent</h2><ul>{history}</ul><form method="post" action="/auth/logout">{hidden(request)}<button>Sign out of this portal</button></form>')
+
+    async def writes(request):
+        if s.mode!='local': raise AppError('WRITES_DISABLED','Writing is controlled by the operator in this mode.',next='Ask the operator.')
+        p=web_actor(request); data=await form(request); service.authorize(p,'myclub:read')
+        runtime.live_writes=str(data.get('enabled','')).lower()=='true'
+        return RedirectResponse('/account',303)
+
+    async def confirm_pending(request):
+        p=web_actor(request); data=await form(request)
+        await service.confirm(p,str(data.get('oid','')))
+        return RedirectResponse('/account',303)
 
     async def connect(request):
         p=web_actor(request); await form(request); service.authorize(p,'myclub:read')
@@ -192,12 +233,14 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         return RedirectResponse('/account',303)
 
     async def logout(request):
-        await form(request); request.session.clear()
+        await form(request)
+        sessions.delete(request.session.get('sid'))
+        request.session.clear()
         return RedirectResponse('/',303)
 
     async def operation(request):
         oid=request.path_params['oid']
-        if not request.session.get('user'): return RedirectResponse('/auth/login?next=/operations/'+oid,303)
+        if current_session(request) is None: return RedirectResponse('/auth/login?next=/operations/'+oid,303)
         p=web_actor(request)
         row=service.operation(p,oid,owner_only=True)
         preview=json.loads(row['preview'])
@@ -299,11 +342,11 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
 
     from mcp.server.auth.routes import create_protected_resource_routes
     metadata_routes=[] if s.mode=='local' else create_protected_resource_routes(AnyHttpUrl(s.resource),[AnyHttpUrl(issuer)],scopes_supported=['myclub:read','myclub:write'],resource_name='PPJ myClub')
-    routes=metadata_routes+[Route('/local/bootstrap',local_bootstrap,methods=['GET','POST']),Route('/',home),Route('/health',lambda r:JSONResponse({'ok':True,'mode':s.mode})),Route('/auth/login',login),Route('/auth/callback',callback),Route('/auth/logout',logout,methods=['POST']),Route('/account',account),Route('/account/connect',connect,methods=['POST']),Route('/account/disconnect',disconnect,methods=['POST']),Route('/account/restore',restore,methods=['POST']),Route('/operations/{oid}',operation),Route('/operations/{oid}/confirm',confirm,methods=['POST']),Route('/connection/browser',remote_browser),Route('/connection/screenshot',remote_screenshot),Route('/connection/input',remote_input,methods=['POST']),Route('/connection/finish',finish_login,methods=['POST']),Route('/connection/cancel',cancel_login,methods=['POST']),Mount('/',app=mcp_app)]
+    routes=metadata_routes+[Route('/local/bootstrap',local_bootstrap,methods=['GET','POST']),Route('/',home),Route('/health',lambda r:JSONResponse({'ok':True,'mode':s.mode})),Route('/auth/login',login),Route('/auth/callback',callback),Route('/auth/logout',logout,methods=['POST']),Route('/account',account),Route('/account/connect',connect,methods=['POST']),Route('/account/disconnect',disconnect,methods=['POST']),Route('/account/restore',restore,methods=['POST']),Route('/account/writes',writes,methods=['POST']),Route('/account/confirm',confirm_pending,methods=['POST']),Route('/operations/{oid}',operation),Route('/operations/{oid}/confirm',confirm,methods=['POST']),Route('/connection/browser',remote_browser),Route('/connection/screenshot',remote_screenshot),Route('/connection/input',remote_input,methods=['POST']),Route('/connection/finish',finish_login,methods=['POST']),Route('/connection/cancel',cancel_login,methods=['POST']),Mount('/',app=mcp_app)]
     app=Starlette(routes=routes,lifespan=lifespan,exception_handlers={DomainError:error})
-    app.add_middleware(SessionMiddleware,secret_key=s.session_secret,session_cookie='myclub_portal',https_only=s.mode=='live',same_site='lax',max_age=3600)
+    app.add_middleware(SessionMiddleware,secret_key=s.session_secret,session_cookie='myclub_portal',https_only=s.mode=='live',same_site='lax',max_age=SESSION_TTL)
     if s.mode=='local': app.add_middleware(LocalBoundary,origin=s.public_url)
-    app.state.bootstrap=bootstrap
+    app.state.runtime=runtime;app.state.sessions=sessions;app.state.bootstrap=bootstrap
     app.state.service=service;app.state.mcp=mcp;app.state.verifier=verifier;app.state.settings=s
     return app
 
