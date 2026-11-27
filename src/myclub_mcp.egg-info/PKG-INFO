@@ -1,0 +1,18 @@
+Metadata-Version: 2.4
+Name: myclub-mcp
+Version: 0.1.0
+Summary: PPJ myClub remote MCP prototype with browser-confirmed attendance changes
+Requires-Python: >=3.12
+Requires-Dist: mcp==1.30.0
+Requires-Dist: starlette==0.52.1
+Requires-Dist: uvicorn==0.54.0
+Requires-Dist: httpx==0.28.1
+Requires-Dist: PyJWT[crypto]==2.15.1
+Requires-Dist: cryptography==46.0.7
+Requires-Dist: authlib==1.9.6
+Requires-Dist: playwright==1.65.2
+Requires-Dist: python-multipart==0.0.33
+Requires-Dist: itsdangerous==2.2.0
+Provides-Extra: test
+Requires-Dist: pytest==9.2.0; extra == "test"
+Requires-Dist: pytest-asyncio==1.5.0; extra == "test"

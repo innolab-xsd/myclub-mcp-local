@@ -1,0 +1,17 @@
+services:
+  app:
+    build: ..
+    init: true
+    restart: unless-stopped
+    env_file: ../.env
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - myclub-data:/app/data
+    shm_size: 512mb
+    security_opt:
+      - no-new-privileges:true
+    # Chromium sandbox requires a host allowing non-root user namespaces.
+    # Validate on the deployment host; do not disable the browser sandbox.
+volumes:
+  myclub-data:

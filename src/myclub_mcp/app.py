@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+import html
+import json
+import secrets
+import time
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+
+from authlib.integrations.starlette_client import OAuth
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from pydantic import AnyHttpUrl
+from starlette.applications import Starlette
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.routing import Mount, Route
+
+from .adapters import DemoAdapter, PlaywrightAdapter
+from .auth import Settings, Verifier, identity, principal
+from .domain import DomainError, Principal
+from .service import Service
+from .store import Store
+from .local_security import Bootstrap, LocalBoundary
+
+
+def page(title: str,body: str,nonce: str | None=None,*,status_code: int=200):
+    nonce=nonce or secrets.token_urlsafe(16)
+    return HTMLResponse(f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)}</title>
+    <style nonce="{nonce}">body{{font:17px system-ui;max-width:760px;margin:24px auto;padding:0 16px;color:#142b38}}button,input{{font:inherit;padding:12px;margin:5px 0}}button{{background:#126664;color:white;border:0;border-radius:6px;cursor:pointer}}a{{color:#126664}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}label{{display:block}}img{{max-width:100%;border:1px solid #aaa}}.notice{{padding:12px;background:#fff1ce}}dt{{font-weight:bold}}dd{{margin:0 0 12px}}</style>
+    <h1>{html.escape(title)}</h1>{body}</html>''',status_code=status_code,headers={'Cache-Control':'no-store','Referrer-Policy':'same-origin',
+    'Content-Security-Policy':f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",'X-Content-Type-Options':'nosniff'})
+
+
+def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_factory=None):
+    s=settings or Settings.from_env()
+    s.validate()
+    store=Store(s.db_path,s.encryption_key)
+    adapter=adapter_factory(store) if adapter_factory else DemoAdapter(store) if s.mode=='demo' else PlaywrightAdapter(store,live_writes=s.live_writes,headed_login=s.mode=='local' and s.local_headed_login)
+    service=Service(store,adapter,s.public_url)
+    verifier=verifier_factory(s,store) if verifier_factory else Verifier(s,store)
+    oauth=OAuth()
+    if s.mode=='live':
+        oauth.register('identity',client_id=s.web_client_id,client_secret=s.web_client_secret,
+            server_metadata_url=s.issuer.rstrip('/')+'/.well-known/openid-configuration',
+            client_kwargs={'scope':'openid profile myclub:read myclub:write','code_challenge_method':'S256'})
+    issuer=s.issuer if s.mode=='live' else s.public_url
+    bootstrap=Bootstrap() if s.mode=='local' else None
+    oauth_kwargs={} if s.mode=='local' else {'token_verifier':verifier,'auth':AuthSettings(issuer_url=AnyHttpUrl(issuer),resource_server_url=AnyHttpUrl(s.resource),required_scopes=['myclub:read'],validate_token_resource=True)}
+    mcp=FastMCP('PPJ myClub',instructions='Only PPJ training attendance is supported. Prepare changes and give the human the confirmation URL; never claim success until status is succeeded. Pending is not success. Unknown results must be reconciled without resubmitting.',
+        **oauth_kwargs,
+        stateless_http=True,json_response=True,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,allowed_hosts=[__import__('urllib.parse',fromlist=['urlsplit']).urlsplit(s.public_url).netloc],allowed_origins=[s.public_url]))
+
+    def actor(): return principal(get_access_token())
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    async def get_connection_status() -> dict:
+        """Use to check whether the caller has connected myClub. The portal is for human login only."""
+        p=actor(); service.authorize(p,'myclub:read')
+        return {'has_saved_session':store.connection(p.user_id) is not None,'portal_url':s.public_url+'/account','mode':s.mode,
+                'note':'A saved session is not proof that myClub still accepts it; the next query checks live authentication.'}
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    async def list_members() -> list[dict]:
+        """List the PPJ members available in the caller's connected parent account."""
+        return await service.members(actor())
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    async def list_events(member_id: str,start_date: str,end_date: str) -> dict:
+        """List PPJ training events for one member and an inclusive YYYY-MM-DD range, at most 31 days. Times include Europe/Helsinki offsets. Non-training activities are excluded. If complete=false, explicitly warn the user that results are partial."""
+        return await service.events(actor(),member_id,start_date,end_date)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,idempotentHint=True))
+    async def prepare_attendance_change(member_id: str,event_id: str,target: str,request_key: str) -> dict:
+        """Prepare ONE training attendance change (target yes/no). Use a stable request_key for retries. Returns a human confirmation URL, never confirmation itself. No myClub write occurs here."""
+        return await service.prepare(actor(),member_id,event_id,target,request_key)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    async def get_operation_status(operation_id: str) -> dict:
+        """Read the requesting client's operation status. Only succeeded is verified completion."""
+        p=actor(); service.authorize(p,'myclub:read')
+        return service.result(service.operation(p,operation_id))
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    async def reconcile_operation(operation_id: str) -> dict:
+        """Read myClub again for an unknown operation. Does not resubmit or change attendance."""
+        return await service.reconcile(actor(),operation_id)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=True,idempotentHint=True))
+    async def disconnect_myclub() -> dict:
+        """Disconnect myClub and delete this user's stored browser session. Does not change any attendance."""
+        return await service.disconnect(actor())
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=True,idempotentHint=True))
+    async def revoke_this_client() -> dict:
+        """Revoke THIS chat client's access to the service immediately; all its tokens are then rejected. Reconnection requires account-portal approval."""
+        p=actor(); service.authorize(p,'myclub:read')
+        async with service.lock(p.user_id): store.revoke(p.user_id,p.client_id)
+        return {'revoked':True}
+
+    def web_actor(request: Request):
+        user=request.session.get('user')
+        if not user or user['expires']<=time.time(): raise DomainError('Sign in to the account portal first.')
+        return Principal(user['id'],user['client'],frozenset(user['scopes']))
+
+    def csrf(request):
+        return request.session.setdefault('csrf',secrets.token_urlsafe(32))
+
+    async def form(request):
+        # Only requests from this origin, with a session-bound CSRF token, can mutate.
+        if request.headers.get('origin')!=s.public_url.rstrip('/'):
+            raise DomainError('Invalid request origin.')
+        data=await request.form(max_fields=10,max_files=0)
+        expected=request.session.get('csrf')
+        if not expected or not secrets.compare_digest(str(data.get('csrf','')),expected):
+            raise DomainError('Invalid form token.')
+        return data
+
+    def hidden(request): return f'<input type="hidden" name="csrf" value="{html.escape(csrf(request))}">'
+
+    async def home(request):
+        return page('PPJ myClub MCP',f'<p>{"DEMO — synthetic data only." if s.mode=="demo" else "Private PPJ training assistant connector."}</p><p><a href="/account">Account and myClub connection</a></p><p>MCP endpoint: <code>{html.escape(s.resource)}</code></p>')
+
+    async def login(request):
+        next_path=request.query_params.get('next','/account')
+        if not next_path.startswith(('/operations/','/account')) or next_path.startswith('//'):
+            next_path='/account'
+        request.session['next']=next_path
+        if s.mode=='local':
+            return page('Local portal sign-in','<p>Open the one-time portal link printed in the local server terminal. It expires after ten minutes and can be used once. Restart the server to issue another link; saved myClub state is retained.</p>',status_code=401)
+        if s.mode=='demo':
+            request.session['user']={'id':identity('demo','demo-user'),'client':'demo-client','scopes':['myclub:read','myclub:write'],'expires':time.time()+3600}
+            return RedirectResponse(next_path,303)
+        return await oauth.identity.authorize_redirect(request,s.public_url+'/auth/callback',resource=s.resource,audience=s.resource)
+
+    async def callback(request):
+        if s.mode!='live': raise DomainError('OAuth is not used in this mode.')
+        token=await oauth.identity.authorize_access_token(request)
+        verified=await verifier.verify_token(token.get('access_token',''))
+        p=principal(verified)
+        # Bind UI to the very same issuer/sub identity as the MCP resource token.
+        request.session['user']={'id':p.user_id,'client':p.client_id,'scopes':list(p.scopes),'expires':min(verified.expires_at,time.time()+3600)}
+        return RedirectResponse(request.session.pop('next','/account'),303)
+
+    async def local_bootstrap(request):
+        if s.mode!='local': return Response(status_code=404)
+        if request.method=='POST':
+            data=await form(request)
+            if not bootstrap.consume(str(data.get('token',''))):
+                return page('Local sign-in failed','<p>The one-time link is invalid, expired or already used. Restart the server to issue a new link.</p>',status_code=401)
+            request.session.clear()
+            request.session['csrf']=secrets.token_urlsafe(32)
+            request.session['user']={'id':identity('local','local-owner'),'client':'local-portal','scopes':['myclub:read']+(['myclub:write'] if s.live_writes else []),'expires':time.time()+3600}
+            return RedirectResponse('/account',303)
+        nonce=secrets.token_urlsafe(16)
+        body=f'''<p>Allow this browser to access the local myClub portal. This link can be used once.</p>
+        <form method="post" action="/local/bootstrap">{hidden(request)}<input type="hidden" name="token" id="bootstrap-token"><button>Open local portal</button></form>
+        <script nonce="{nonce}">const token=location.hash.slice(1);history.replaceState(null,'','/local/bootstrap');document.getElementById('bootstrap-token').value=token;</script>'''
+        return page('Local portal sign-in',body,nonce)
+
+    async def account(request):
+        if not request.session.get('user'):
+            return RedirectResponse('/auth/login',303)
+        p=web_actor(request)
+        connected=store.connection(p.user_id) is not None
+        blocked=store.db.execute('SELECT client FROM blocked_grants WHERE user=?',(p.user_id,)).fetchall()
+        grants=''.join(f'<form method="post" action="/account/restore">{hidden(request)}<input type="hidden" name="client" value="{html.escape(r["client"])}"><button>Allow client {html.escape(r["client"])}</button></form>' for r in blocked)
+        return page('Account',f'<p class="notice">{"DEMO: no real myClub account is used." if s.mode=="demo" else "myClub session stays encrypted on this server. Passwords are not saved."}</p><p>Saved connection: {connected}</p><form method="post" action="/account/connect">{hidden(request)}<button>{"Reconnect" if connected else "Connect myClub"}</button></form><form method="post" action="/account/disconnect">{hidden(request)}<button>Disconnect myClub and erase saved session</button></form>{grants}<form method="post" action="/auth/logout">{hidden(request)}<button>Sign out of this portal</button></form>')
+
+    async def connect(request):
+        p=web_actor(request); await form(request); service.authorize(p,'myclub:read')
+        async with service.lock(p.user_id):
+            if s.mode=='demo':
+                store.save_state(p.user_id,{'demo':True})
+                return RedirectResponse('/account',303)
+            await adapter.start_login(p.user_id)
+        return RedirectResponse('/connection/browser',303)
+
+    async def disconnect(request):
+        p=web_actor(request); await form(request)
+        await service.disconnect(p)
+        return RedirectResponse('/account',303)
+
+    async def restore(request):
+        p=web_actor(request); data=await form(request)
+        async with service.lock(p.user_id): store.db.execute('DELETE FROM blocked_grants WHERE user=? AND client=?',(p.user_id,str(data.get('client',''))))
+        return RedirectResponse('/account',303)
+
+    async def logout(request):
+        await form(request); request.session.clear()
+        return RedirectResponse('/',303)
+
+    async def operation(request):
+        oid=request.path_params['oid']
+        if not request.session.get('user'): return RedirectResponse('/auth/login?next=/operations/'+oid,303)
+        p=web_actor(request)
+        row=service.operation(p,oid,owner_only=True)
+        preview=json.loads(row['preview'])
+        fields=''.join(f'<dt>{html.escape(key)}</dt><dd>{html.escape(str(value))}</dd>' for key,value in preview.items())
+        body=f'<p>Requesting client: {html.escape(row["client"])}</p><dl>{fields}</dl><p>Status: <strong>{html.escape(row["status"])}</strong></p><p>{html.escape(row["detail"])}</p>'
+        if row['status']=='pending' and time.time()<row['expires']:
+            body+=f'<form method="post" action="/operations/{oid}/confirm">{hidden(request)}<button>Confirm this attendance change</button></form><p>Confirmation expires in {max(0,int(row["expires"]-time.time()))} seconds. Closing this page makes no change.</p>'
+        body+='<p><a href="/account">Account</a></p>'
+        return page('Confirm attendance change',body)
+
+    async def confirm(request):
+        p=web_actor(request); await form(request)
+        await service.confirm(p,request.path_params['oid'])
+        return RedirectResponse('/operations/'+request.path_params['oid'],303)
+
+    async def remote_browser(request):
+        p=web_actor(request)
+        if s.mode not in ('live','local'): raise DomainError('No real browser is available in demo mode.')
+        async with service.lock(p.user_id): await adapter.login_page(p.user_id)
+        if s.mode=='local' and s.local_headed_login:
+            return page('Finish local myClub login',f'''<p>A dedicated Chromium window opened on this Mac. Sign in to PPJ myClub there, then return here. Your password is entered directly in myClub; this portal does not collect it.</p><form method="post" action="/connection/finish">{hidden(request)}<button>Finish — I have signed in</button></form><form method="post" action="/connection/cancel">{hidden(request)}<button>Cancel login</button></form>''')
+        nonce=secrets.token_urlsafe(16)
+        body=f'''<p>Remote server browser. Click the image to focus a field, enter its value below, then send it. Finish only after myClub shows the signed-in account. This window expires after 10 minutes.</p>
+        <img id="screen" src="/connection/screenshot" alt="myClub remote login browser">
+        <form id="input" method="post" action="/connection/input">{hidden(request)}<input id="action" name="action" type="hidden" value="type"><input id="x" name="x" type="hidden"><input id="y" name="y" type="hidden"><label>Text to enter into the focused field<input id="value" name="value" type="password" autocomplete="off" maxlength="512"></label><button>Send to focused field</button><button type="button" id="enter">Press Enter</button><button type="button" id="refresh">Refresh view</button></form>
+        <form method="post" action="/connection/finish">{hidden(request)}<button>Finish — I have signed in</button></form><form method="post" action="/connection/cancel">{hidden(request)}<button>Cancel login</button></form>
+        <script nonce="{nonce}">
+        const img=document.getElementById('screen'),f=document.getElementById('input');
+        function refresh(){{img.src='/connection/screenshot?t='+Date.now();}}
+        async function send(action,x='',y=''){{const d=new FormData(f);d.set('action',action);d.set('x',x);d.set('y',y);try{{let r=await fetch('/connection/input',{{method:'POST',body:d}});if(!r.ok)alert('Action failed. Refresh or restart login.');}}finally{{document.getElementById('value').value='';refresh();}}}}
+        img.onclick=e=>{{let r=img.getBoundingClientRect();send('click',Math.round((e.clientX-r.left)*img.naturalWidth/r.width),Math.round((e.clientY-r.top)*img.naturalHeight/r.height));}};
+        f.onsubmit=e=>{{e.preventDefault();send('type');}};
+        document.getElementById('enter').onclick=()=>send('enter');document.getElementById('refresh').onclick=refresh;
+        </script>'''
+        return page('Connect myClub securely',body,nonce)
+
+    async def remote_screenshot(request):
+        p=web_actor(request)
+        async with service.lock(p.user_id):
+            browser_page=await adapter.login_page(p.user_id)
+            return Response(await browser_page.screenshot(),media_type='image/png',headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
+
+    async def remote_input(request):
+        p=web_actor(request); data=await form(request)
+        async with service.lock(p.user_id):
+            browser_page=await adapter.login_page(p.user_id)
+            action=data.get('action')
+            if action=='click':
+                x,y=int(data.get('x',-1)),int(data.get('y',-1))
+                if not (0<=x<=900 and 0<=y<=1100): raise DomainError('Click is out of bounds.')
+                await browser_page.mouse.click(x,y)
+            elif action=='type':
+                text=str(data.get('value',''))
+                if len(text)>512: raise DomainError('Input is too long.')
+                # Only login input fields, never page scripts/URLs. No logging of input.
+                focused=browser_page.locator('input:focus')
+                if await focused.count()!=1 or (await focused.get_attribute('type')) not in ('email','password','text','tel',None):
+                    raise DomainError('Click a login input field first.')
+                try:
+                    await focused.fill(text)
+                except Exception:
+                    raise DomainError('Browser input could not complete. Refresh the view before trying again.') from None
+            elif action=='enter': await browser_page.keyboard.press('Enter')
+            else: raise DomainError('Unknown browser action.')
+        return JSONResponse({'ok':True},headers={'Cache-Control':'no-store'})
+
+    async def finish_login(request):
+        p=web_actor(request); await form(request)
+        async with service.lock(p.user_id): await adapter.finish_login(p.user_id)
+        return RedirectResponse('/account',303)
+
+    async def cancel_login(request):
+        p=web_actor(request); await form(request)
+        async with service.lock(p.user_id): await adapter.cancel_login(p.user_id)
+        return RedirectResponse('/account',303)
+
+    async def error(request,exc):
+        return page('Action could not complete','<p>'+html.escape(str(exc))+'</p><p><a href="/account">Open account portal</a></p>',status_code=400) if isinstance(exc,DomainError) else page('Service error','<p>The request could not complete. No success is implied. Check the operation status before trying another change.</p>')
+
+    mcp_app=mcp.streamable_http_app()
+    if s.mode=='local':
+        from starlette.middleware.authentication import AuthenticationMiddleware
+        from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend,RequireAuthMiddleware
+        from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
+        mcp_app=AuthenticationMiddleware(AuthContextMiddleware(RequireAuthMiddleware(mcp_app,['myclub:read'])),backend=BearerAuthBackend(verifier,resource_server_url=AnyHttpUrl(s.resource)))
+    @asynccontextmanager
+    async def lifespan(app):
+        # Exactly one worker per database/browser service. See deployment notes.
+        import fcntl
+        lease=open(str(s.db_path)+'.lock','a')
+        try: fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            lease.close(); raise RuntimeError('Only one application worker may use this database.')
+        try:
+            store.db.execute("UPDATE operations SET status='unknown',detail='Service restarted during execution; read-only reconciliation required.' WHERE status='executing'")
+            async with mcp.session_manager.run(): yield
+        finally:
+            await adapter.close(); store.close(); lease.close()
+
+    from mcp.server.auth.routes import create_protected_resource_routes
+    metadata_routes=[] if s.mode=='local' else create_protected_resource_routes(AnyHttpUrl(s.resource),[AnyHttpUrl(issuer)],scopes_supported=['myclub:read','myclub:write'],resource_name='PPJ myClub')
+    routes=metadata_routes+[Route('/local/bootstrap',local_bootstrap,methods=['GET','POST']),Route('/',home),Route('/health',lambda r:JSONResponse({'ok':True,'mode':s.mode})),Route('/auth/login',login),Route('/auth/callback',callback),Route('/auth/logout',logout,methods=['POST']),Route('/account',account),Route('/account/connect',connect,methods=['POST']),Route('/account/disconnect',disconnect,methods=['POST']),Route('/account/restore',restore,methods=['POST']),Route('/operations/{oid}',operation),Route('/operations/{oid}/confirm',confirm,methods=['POST']),Route('/connection/browser',remote_browser),Route('/connection/screenshot',remote_screenshot),Route('/connection/input',remote_input,methods=['POST']),Route('/connection/finish',finish_login,methods=['POST']),Route('/connection/cancel',cancel_login,methods=['POST']),Mount('/',app=mcp_app)]
+    app=Starlette(routes=routes,lifespan=lifespan,exception_handlers={DomainError:error})
+    app.add_middleware(SessionMiddleware,secret_key=s.session_secret,session_cookie='myclub_portal',https_only=s.mode=='live',same_site='lax',max_age=3600)
+    if s.mode=='local': app.add_middleware(LocalBoundary,origin=s.public_url)
+    app.state.bootstrap=bootstrap
+    app.state.service=service;app.state.mcp=mcp;app.state.verifier=verifier;app.state.settings=s
+    return app
+
+
+def main():
+    import uvicorn
+    settings=Settings.from_env()
+    app=create_app(settings)
+    if settings.mode=='local':
+        print('One-time local portal link (expires in 10 minutes; do not share): '+settings.public_url+'/local/bootstrap#'+app.state.bootstrap.token,flush=True)
+    from urllib.parse import urlsplit
+    port=urlsplit(settings.public_url).port or (443 if settings.public_url.startswith('https:') else 8000)
+    uvicorn.run(app,host='127.0.0.1' if settings.mode in ('demo','local') else '0.0.0.0',port=port if settings.mode=='local' else 8000,workers=1,access_log=False,proxy_headers=settings.mode!='local')
+
+
+if __name__=='__main__': main()

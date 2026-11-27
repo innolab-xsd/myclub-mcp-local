@@ -1,0 +1,2 @@
+[console_scripts]
+myclub-mcp = myclub_mcp.app:main

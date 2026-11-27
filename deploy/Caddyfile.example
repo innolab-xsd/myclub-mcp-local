@@ -1,0 +1,5 @@
+myclub-assistant.example {
+    reverse_proxy 127.0.0.1:8000
+    # Do not enable request-body logging, traces, screen capture or session replay.
+    header Strict-Transport-Security "max-age=31536000"
+}

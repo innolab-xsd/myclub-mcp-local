@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import sqlite3
+from dataclasses import asdict
+from typing import Callable
+
+from .domain import ClubAdapter, DomainError, Event, Principal, checked_range, utc_now
+from .store import Store
+
+
+class Service:
+    def __init__(self, store: Store, adapter: ClubAdapter, base_url: str, *, clock: Callable = utc_now, ttl: int = 600):
+        self.store, self.adapter, self.base_url = store, adapter, base_url.rstrip('/')
+        self.clock, self.ttl = clock, ttl
+        self.locks: dict[str, asyncio.Lock] = {}
+
+    def lock(self, user: str) -> asyncio.Lock:
+        return self.locks.setdefault(user, asyncio.Lock())
+
+    def authorize(self, p: Principal, scope: str):
+        p.require(scope)
+        if not self.store.allowed(p.user_id, p.client_id):
+            raise DomainError("This client's authorization was revoked.")
+
+    async def members(self, p: Principal):
+        self.authorize(p, 'myclub:read')
+        async with self.lock(p.user_id):
+            self.authorize(p, 'myclub:read')
+            return [asdict(m) for m in await self.adapter.members(p.user_id)]
+
+    async def events(self, p: Principal, member: str, start: str, end: str):
+        self.authorize(p, 'myclub:read')
+        first, last = checked_range(start, end)
+        async with self.lock(p.user_id):
+            self.authorize(p, 'myclub:read')
+            events = [asdict(e) for e in await self.adapter.events(p.user_id, member, first, last)]
+            complete = getattr(self.adapter, 'listing_complete', False)
+            return {'events': events, 'complete': complete, 'notice': None if complete else 'Partial/experimental listing: page exhaustion and events without attendance controls are not yet verified. Do not describe this as the complete schedule.'}
+
+    def operation(self, p: Principal, operation_id: str, *, owner_only: bool = False):
+        row = self.store.db.execute("SELECT * FROM operations WHERE id=? AND user=?", (operation_id, p.user_id)).fetchone()
+        if not row or (not owner_only and row['client'] != p.client_id):
+            raise DomainError("Operation not found.")
+        return row
+
+    def result(self, row):
+        return {'operation_id': row['id'], 'status': row['status'], 'detail': row['detail'],
+                'preview': json.loads(row['preview']), 'expires_at': row['expires'],
+                'observed': json.loads(row['observed']) if row['observed'] else None}
+
+    async def prepare(self, p: Principal, member: str, event_id: str, target: str, request_key: str):
+        self.authorize(p, 'myclub:write')
+        if target not in ('yes','no') or not 1 <= len(request_key) <= 128:
+            raise DomainError("Target must be yes/no and request_key must contain 1–128 characters.")
+        async with self.lock(p.user_id):
+            self.authorize(p, 'myclub:write')
+            old = self.store.db.execute("SELECT * FROM operations WHERE user=? AND client=? AND request_key=?", (p.user_id,p.client_id,request_key)).fetchone()
+            if old:
+                if (old['member'],old['event'],old['target']) != (member,event_id,target):
+                    raise DomainError("request_key was already used for a different action.")
+                return self.with_url(old)
+            unresolved = self.store.db.execute("SELECT 1 FROM operations WHERE user=? AND status IN ('unknown','executing')", (p.user_id,)).fetchone()
+            if unresolved:
+                raise DomainError("An earlier operation has an unknown result. Reconcile it before preparing another change.")
+            members = await self.adapter.members(p.user_id)
+            member_names = [m.name for m in members if m.id == member]
+            if len(member_names) != 1:
+                raise DomainError('Member could not be uniquely verified.')
+            if getattr(self.adapter, 'live_writes', True) is False:
+                raise DomainError('Live writes are disabled pending PPJ adapter acceptance.')
+            event = await self.adapter.event(p.user_id,member,event_id)
+            self._identity(event,member,event_id)
+            if not event.registration_open and event.attendance != target:
+                raise DomainError("Registration is closed or the attendance controls are unavailable.")
+            connection = self.store.connection(p.user_id)
+            if not connection:
+                raise DomainError("Connect myClub first.")
+            oid, now = secrets.token_urlsafe(24), self.clock()
+            preview = asdict(event) | {'member_name': member_names[0], 'target': target}
+            status = 'succeeded' if event.attendance == target else 'pending'
+            detail = 'Already in the requested state; no change made.' if status == 'succeeded' else 'Awaiting the account owner’s browser confirmation.'
+            self.store.db.execute("""INSERT INTO operations(id,user,client,request_key,member,event,target,preview,fingerprint,connection_version,created,expires,status,detail)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (oid,p.user_id,p.client_id,request_key,member,event_id,target,json.dumps(preview),event.fingerprint(),connection['version'],now,now+self.ttl,status,detail))
+            return self.with_url(self.operation(p,oid))
+
+    def with_url(self,row):
+        result = self.result(row)
+        if row['status']=='pending':
+            # This URL is an identifier, not a bearer credential; OIDC owner login is required.
+            result['confirmation_url'] = f"{self.base_url}/operations/{row['id']}"
+        return result
+
+    @staticmethod
+    def _identity(event: Event,member: str,eid: str):
+        if event.member_id != member or event.id != eid:
+            raise DomainError("myClub returned a different member or event. No change made.")
+
+    async def confirm(self, p: Principal, oid: str):
+        p.require('myclub:write')
+        async with self.lock(p.user_id):
+            self.authorize(p, 'myclub:write')
+            row = self.operation(p,oid,owner_only=True)
+            if row['status'] != 'pending':
+                return self.result(row)
+            if not self.store.allowed(row['user'],row['client']):
+                return self._finish(oid,'failed','The requesting client was revoked.')
+            if self.clock() >= row['expires']:
+                return self._finish(oid,'failed','Confirmation expired. Request a fresh preview.')
+            connection = self.store.connection(p.user_id)
+            if not connection or connection['version'] != row['connection_version']:
+                return self._finish(oid,'failed','myClub connection changed. Request a fresh preview.')
+            if self.store.db.execute("SELECT 1 FROM operations WHERE user=? AND status IN ('unknown','executing')",(p.user_id,)).fetchone():
+                raise DomainError("Resolve the previous unknown operation first.")
+            try:
+                current = await self.adapter.event(p.user_id,row['member'],row['event'])
+                self._identity(current,row['member'],row['event'])
+            except Exception:
+                return self._finish(oid,'failed','Could not verify the member and event before submission. Nothing submitted.')
+            if current.fingerprint() != row['fingerprint']:
+                return self._finish(oid,'failed','Event details or attendance changed. Request a fresh preview.')
+            if not current.registration_open:
+                return self._finish(oid,'failed','Registration is no longer open.')
+            if self.clock() >= row['expires']:
+                return self._finish(oid,'failed','Confirmation expired during validation. Nothing submitted.')
+            # Compare-and-swap persists before any click; the partial unique index serializes writes.
+            try:
+                changed = self.store.db.execute("UPDATE operations SET status='executing' WHERE id=? AND status='pending'",(oid,)).rowcount
+            except sqlite3.IntegrityError as exc:
+                raise DomainError("Another operation is executing.") from exc
+            if not changed:
+                return self.result(self.operation(p,oid,owner_only=True))
+            try:
+                await self.adapter.submit(p.user_id,row['member'],row['event'],row['target'],current)
+                observed = await self.adapter.verify(p.user_id,row['member'],row['event'])
+                self._identity(observed,row['member'],row['event'])
+                stable_fields = ('name', 'starts_at', 'ends_at', 'location', 'deadline')
+                if observed.attendance == row['target'] and all(getattr(observed, field) == getattr(current, field) for field in stable_fields):
+                    return self._finish(oid,'succeeded','Completed and verified after reloading myClub.',observed)
+                return self._finish(oid,'unknown','Submission returned, but the requested state was not verified. No automatic retry.',observed)
+            except Exception:
+                # A timeout may occur after upstream accepted the mutation. Do not label it failed.
+                return self._finish(oid,'unknown','Submission may have reached myClub. Read-only reconciliation required; no automatic retry.')
+
+    def _finish(self,oid,status,detail,observed: Event | None=None):
+        self.store.db.execute("UPDATE operations SET status=?,detail=?,observed=? WHERE id=?",(status,detail,json.dumps(asdict(observed)) if observed else None,oid))
+        return self.result(self.store.db.execute("SELECT * FROM operations WHERE id=?",(oid,)).fetchone())
+
+    async def reconcile(self,p: Principal,oid: str):
+        self.authorize(p,'myclub:read')
+        async with self.lock(p.user_id):
+            self.authorize(p, 'myclub:read')
+            row=self.operation(p,oid)
+            if row['status'] != 'unknown':
+                return self.result(row)
+            observed=await self.adapter.verify(p.user_id,row['member'],row['event'])
+            self._identity(observed,row['member'],row['event'])
+            if observed.attendance==row['target']:
+                return self._finish(oid,'succeeded','Requested state is now verified; no additional submission made.',observed)
+            # Conservative: an upstream delayed mutation cannot be disproved by one read.
+            self.store.db.execute("UPDATE operations SET observed=? WHERE id=?",(json.dumps(asdict(observed)),oid))
+            return self.result(self.operation(p,oid))
+
+    async def disconnect(self,p: Principal):
+        self.authorize(p,'myclub:read')
+        async with self.lock(p.user_id):
+            self.authorize(p, 'myclub:read')
+            await self.adapter.disconnect(p.user_id)
+            self.store.drop_state(p.user_id)
+            return {'connected':False}
