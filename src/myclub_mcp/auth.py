@@ -30,6 +30,7 @@ class Settings:
     invite_subjects: frozenset[str] = frozenset()
     local_token: str = ''
     local_headed_login: bool = True
+    auto_confirm: bool = False
 
     @property
     def resource(self): return self.public_url.rstrip('/')+'/mcp'
@@ -44,7 +45,8 @@ class Settings:
             live_writes=os.environ.get('LIVE_WRITES_ENABLED','false').lower()=='true',demo_token=os.environ.get('DEMO_TOKEN',''),
             invite_subjects=frozenset(s.strip() for s in os.environ.get('INVITE_SUBJECTS','').split(',') if s.strip()),
             local_token=os.environ.get('MYCLUB_MCP_TOKEN',''),
-            local_headed_login=os.environ.get('LOCAL_HEADED_LOGIN','true').lower()=='true')
+            local_headed_login=os.environ.get('LOCAL_HEADED_LOGIN','true').lower()=='true',
+            auto_confirm=os.environ.get('LOCAL_AUTO_CONFIRM','false').lower()=='true')
 
     def validate(self):
         if self.mode not in {'live','demo','local'}: raise ValueError('APP_MODE must be live, demo or local')
@@ -66,6 +68,8 @@ class Settings:
                 if urlsplit(value).scheme!='https': raise ValueError('Live URLs must use HTTPS')
             if not self.web_client_id or not self.web_client_secret or not self.invite_subjects:
                 raise ValueError('Live mode requires an OIDC web client and explicit INVITE_SUBJECTS')
+        if self.auto_confirm and (self.mode != 'local' or not self.live_writes):
+            raise ValueError('LOCAL_AUTO_CONFIRM requires local mode with LIVE_WRITES_ENABLED=true')
 
 
 def identity(issuer: str,subject: str) -> str:
@@ -73,8 +77,8 @@ def identity(issuer: str,subject: str) -> str:
 
 
 class Verifier:
-    def __init__(self,settings: Settings,store):
-        self.settings,self.store=settings,store
+    def __init__(self,settings: Settings,store,*,runtime=None):
+        self.settings,self.store,self.runtime=settings,store,runtime
         self.jwks=jwt.PyJWKClient(settings.jwks_url,cache_keys=True,timeout=5) if settings.mode=='live' else None
 
     async def verify_token(self,token: str) -> AccessToken | None:
@@ -83,7 +87,8 @@ class Verifier:
             if not secrets.compare_digest(token,s.local_token): return None
             user=identity('local','local-owner')
             if not self.store.allowed(user,'opencode-local'): return None
-            scopes=['myclub:read']+(['myclub:write'] if s.live_writes else [])
+            writes = self.runtime.live_writes if self.runtime is not None else s.live_writes
+            scopes=['myclub:read']+(['myclub:write'] if writes else [])
             return AccessToken(token=token,client_id='opencode-local',subject=user,scopes=scopes,resource=s.resource)
         if s.mode=='demo':
             if not secrets.compare_digest(token,s.demo_token): return None
