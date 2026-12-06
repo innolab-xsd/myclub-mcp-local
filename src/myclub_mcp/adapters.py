@@ -485,7 +485,7 @@ class PlaywrightAdapter:
         finally: await context.close()
 
     async def submit(self,user,member,event,target,expected=None,*,comment: str | None=None):
-        if not re.fullmatch(r"[0-9]+", event) or target not in ("yes", "no"):
+        if not re.fullmatch(r"[0-9]+", event) or target not in ("yes", "no", "unanswered"):
             raise DomainError("Invalid PPJ event or target.")
         writes = self.runtime_config.live_writes if self.runtime_config is not None else self.live_writes
         if not writes:
@@ -499,7 +499,10 @@ class PlaywrightAdapter:
             latest=[replace(e,member_id=member) for e in listing.events if e.id==event]
             if len(latest)!=1 or expected is None or latest[0].fingerprint()!=expected.fingerprint() or not latest[0].registration_open:
                 raise DomainError('Training changed immediately before submission. No click performed.')
-            label='Osallistun' if target=='yes' else 'En osallistu'
+            if target=='unanswered':
+                label='Osallistun' if expected.attendance=='yes' else 'En osallistu'
+            else:
+                label='Osallistun' if target=='yes' else 'En osallistu'
             link=page.locator(f'a[href^="/flow/events/{event}/edit"]').filter(has_text=re.compile('^'+re.escape(label)+'$'))
             if await link.count()!=1:
                 raise DomainError('Attendance control was not uniquely found.')

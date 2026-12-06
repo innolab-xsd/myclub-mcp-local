@@ -72,8 +72,8 @@ class Service:
 
     async def prepare(self, p: Principal, member: str, event_id: str, target: str, request_key: str):
         self.authorize(p, 'myclub:write')
-        if target not in ('yes','no') or not 1 <= len(request_key) <= 128:
-            raise DomainError("Target must be yes/no and request_key must contain 1–128 characters.")
+        if target not in ('yes','no','unanswered') or not 1 <= len(request_key) <= 128:
+            raise DomainError("Target must be yes/no/unanswered and request_key must contain 1–128 characters.")
         async with self.lock(p.user_id):
             self.authorize(p, 'myclub:write')
             old = self.store.db.execute("SELECT * FROM operations WHERE user=? AND client=? AND request_key=?", (p.user_id,p.client_id,request_key)).fetchone()
@@ -138,8 +138,8 @@ class Service:
 
     async def confirm(self, p: Principal, oid: str, *, target: str | None = None, comment: str | None = None):
         p.require('myclub:write')
-        if target is not None and target not in ('yes', 'no'):
-            raise DomainError("Target must be yes/no.")
+        if target is not None and target not in ('yes', 'no', 'unanswered'):
+            raise DomainError("Target must be yes/no/unanswered.")
         clean_comment = comment.strip()[:500] if isinstance(comment, str) and comment.strip() else None
         if target is not None:
             row = self.operation(p, oid, owner_only=True)
@@ -238,8 +238,8 @@ class Service:
         """Mark an operation queued and process it on the user's background worker."""
         p.require('myclub:write')
         self.authorize(p, 'myclub:write')
-        if target is not None and target not in ('yes', 'no'):
-            raise DomainError("Target must be yes/no.")
+        if target is not None and target not in ('yes', 'no', 'unanswered'):
+            raise DomainError("Target must be yes/no/unanswered.")
         clean_comment = comment.strip()[:500] if isinstance(comment, str) and comment.strip() else None
         row = self.operation(p, oid, owner_only=True)
         if row['status'] == 'succeeded' and (

@@ -222,5 +222,17 @@ async def test_confirm_and_enqueue_pass_absence_comment(rig):
     await service.close()
 
 
+async def test_confirm_can_untoggle_yes_to_unanswered(rig):
+    service, adapter, p = rig
+    with_runtime(service, live_writes=True)
+    prep = await service.prepare(p, 'demo-member', 'demo-training', 'yes', 'untoggle-1')
+    confirmed = await service.confirm(p, prep['operation_id'])
+    assert confirmed['observed']['attendance'] == 'yes'
+    cleared = await service.confirm(p, confirmed['operation_id'], target='unanswered')
+    assert cleared['status'] == 'succeeded'
+    assert cleared['observed']['attendance'] == 'unanswered'
+
+
+
 
 
