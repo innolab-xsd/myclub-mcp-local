@@ -231,6 +231,9 @@ async def test_confirm_can_untoggle_yes_to_unanswered(rig):
     cleared = await service.confirm(p, confirmed['operation_id'], target='unanswered')
     assert cleared['status'] == 'succeeded'
     assert cleared['observed']['attendance'] == 'unanswered'
+    latest = service.card_state(p, prep['operation_id'])
+    assert latest['operation_id'] == cleared['operation_id']
+    assert latest['observed']['attendance'] == 'unanswered'
 
 
 

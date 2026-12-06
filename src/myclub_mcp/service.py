@@ -234,6 +234,16 @@ class Service:
             res['observed'] = asdict(event)
             return res
 
+    def card_state(self, p: Principal, oid: str):
+        """App-only: return the latest persisted operation for this event from SQLite."""
+        self.authorize(p, 'myclub:read')
+        row = self.operation(p, oid, owner_only=True)
+        latest = self.store.db.execute(
+            "SELECT * FROM operations WHERE user=? AND member=? AND event=? ORDER BY created DESC LIMIT 1",
+            (p.user_id, row['member'], row['event']),
+        ).fetchone()
+        return self.result(latest or row)
+
     async def enqueue_confirm(self, p: Principal, oid: str, *, target: str | None = None, comment: str | None = None):
         """Mark an operation queued and process it on the user's background worker."""
         p.require('myclub:write')

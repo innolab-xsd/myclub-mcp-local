@@ -137,6 +137,12 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         """App-only: fetch the live attendance status from myClub for the inline confirmation card."""
         return await service.refresh(actor(),operation_id)
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True),meta={'ui':{'visibility':['app']}})
+    @tool_errors
+    async def get_card_state_from_app(operation_id: str) -> dict:
+        """App-only: read the latest persisted state for this card's event from SQLite."""
+        return service.card_state(actor(),operation_id)
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     @tool_errors
     async def get_operation_status(operation_id: str) -> dict:
