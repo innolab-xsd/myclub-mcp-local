@@ -276,6 +276,16 @@ def test_ensure_server_guards_against_unnecessary_restart(tmp_path, monkeypatch)
     assert killed == []
 
 
+def test_local_cli_shorthands(tmp_path, monkeypatch):
+    import json
+    from myclub_mcp import local
+    cfg = tmp_path / 'cursor.json'
+    monkeypatch.setattr(local, 'install_cursor', lambda state, port: (cfg.write_text(json.dumps({'ok': True, 'port': port})), cfg)[1])
+    assert local.main(['cursor', '--port', '8766', '--state-dir', str(tmp_path)]) == 0
+    assert json.loads(cfg.read_text())['port'] == 8766
+
+
+
 
 
 

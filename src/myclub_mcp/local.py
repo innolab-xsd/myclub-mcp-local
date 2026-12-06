@@ -124,8 +124,24 @@ def install_claude(state_dir: Path | None = None, port: int = 8765, config_path:
     return target
 
 
+_SHORTHANDS = {
+    'agy': ['--setup-antigravity'],
+    'antigravity': ['--setup-antigravity'],
+    'claude': ['--setup-claude'],
+    'cursor': ['--setup-cursor'],
+    'opencode': ['--setup-opencode'],
+    'connect': ['--enable-writes'],
+}
+
+
 def main(argv=None):
-    parser=argparse.ArgumentParser(description='Run the real myClub adapter locally with loopback-only access.')
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in _SHORTHANDS:
+        raw_argv = _SHORTHANDS[raw_argv[0]] + raw_argv[1:]
+    parser=argparse.ArgumentParser(
+        description='Run the real myClub adapter locally with loopback-only access.',
+        epilog='Shorthands: agy | claude | cursor | opencode (client setup), connect (start with writes enabled).',
+    )
     parser.add_argument('--state-dir',type=Path,default=default_state_dir())
     parser.add_argument('--port',type=int,default=8765)
     parser.add_argument('--enable-writes',action='store_true',help='Explicitly enable real myClub attendance changes; human browser confirmation is still required.')
@@ -136,7 +152,7 @@ def main(argv=None):
     parser.add_argument('--setup-opencode',action='store_true',help='Register myclub-local in ~/.config/opencode/opencode.json and exit.')
     parser.add_argument('--setup-cursor',action='store_true',help='Register myclub-local in ~/.cursor/mcp.json and exit.')
     parser.add_argument('--no-open',action='store_true',help='Do not auto-open the one-time portal link on first run.')
-    args=parser.parse_args(argv)
+    args=parser.parse_args(raw_argv)
     if not 1024<=args.port<=65535: parser.error('--port must be 1024–65535')
     if args.auto_confirm and not args.enable_writes: parser.error('--auto-confirm requires --enable-writes')
     state=args.state_dir.expanduser().resolve()

@@ -345,11 +345,11 @@ Portal sign-in survives a restart (server-side sessions). The one-time `/local/b
    ```
 2. Register `myclub-local` in your client (one time — auto-starts the local server in the background when needed):
    ```sh
-   myclub-mcp-local --setup-antigravity   # or --setup-claude / --setup-cursor / --setup-opencode
+   myclub-mcp-local agy   # or: claude / cursor / opencode
    ```
 3. On first use (or if your myClub session expired), start the local portal once (automatically installs Playwright Chromium if missing) and connect myClub:
    ```sh
-   myclub-mcp-local --enable-writes
+   myclub-mcp-local connect
    ```
    Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**. After that, the client plugin/bridge auto-starts the server whenever needed.
 
