@@ -28,9 +28,14 @@ def test_auth_discovery_and_mcp_tool_list(tmp_path):
         headers={'Authorization':'Bearer '+s.demo_token,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-06-18'}
         result=c.post('/mcp',headers=headers,json={'jsonrpc':'2.0','id':2,'method':'tools/list'})
         assert result.status_code==200,result.text
-        names={t['name'] for t in result.json()['result']['tools']}
-        assert 'prepare_attendance_change' in names
-        assert not any('commit' in n or 'confirm' in n for n in names)
+        tools=result.json()['result']['tools']
+        model_names={t['name'] for t in tools if (t.get('_meta') or {}).get('ui',{}).get('visibility')!=['app']}
+        assert 'prepare_attendance_change' in model_names
+        assert not any('commit' in n or 'confirm' in n for n in model_names)
+        prep=next(t for t in tools if t['name']=='prepare_attendance_change')
+        assert prep['_meta']['ui']['resourceUri']=='ui://myclub/confirm-attendance.html'
+        app_confirm=next(t for t in tools if t['name']=='confirm_attendance_from_app')
+        assert app_confirm['_meta']['ui']['visibility']==['app']
 
 
 def test_portal_csrf_confirm_owner_and_escape(tmp_path):
@@ -98,5 +103,22 @@ async def test_official_sdk_roundtrip(tmp_path):
                     assert not result.isError
                     op=await session.call_tool('prepare_attendance_change',{'member_id':'demo-member','event_id':'demo-training','target':'yes','request_key':'sdk'})
                     assert not op.isError
-                    assert __import__('json').loads(op.content[0].text)['status']=='pending'
+                    prepared=__import__('json').loads(op.content[0].text)
+                    assert prepared['status']=='pending'
                     assert app.state.service.adapter.submissions==0
+                    res=await session.read_resource('ui://myclub/confirm-attendance.html')
+                    assert res.contents[0].mimeType=='text/html;profile=mcp-app'
+                    assert 'confirm_attendance_from_app' in res.contents[0].text
+                    confirmed=await session.call_tool('confirm_attendance_from_app',{'operation_id':prepared['operation_id'],'target':'no'})
+                    assert not confirmed.isError
+                    confirmed_json=__import__('json').loads(confirmed.content[0].text)
+                    assert confirmed_json['status'] in ('queued','succeeded')
+                    for _ in range(50):
+                        polled=await session.call_tool('get_operation_status',{'operation_id':prepared['operation_id']})
+                        polled_json=__import__('json').loads(polled.content[0].text)
+                        if polled_json['status']=='succeeded':
+                            break
+                        await __import__('asyncio').sleep(0.01)
+                    assert polled_json['status']=='succeeded'
+                    assert polled_json['observed']['attendance']=='no'
+                    assert app.state.service.adapter.submissions==1

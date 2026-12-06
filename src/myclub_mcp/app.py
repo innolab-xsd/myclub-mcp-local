@@ -6,6 +6,7 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from pathlib import Path
 
 from authlib.integrations.starlette_client import OAuth
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -35,7 +36,7 @@ def page(title: str,body: str,nonce: str | None=None,*,status_code: int=200):
     nonce=nonce or secrets.token_urlsafe(16)
     return HTMLResponse(f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)}</title>
     <style nonce="{nonce}">body{{font:17px system-ui;max-width:760px;margin:24px auto;padding:0 16px;color:#142b38}}button,input{{font:inherit;padding:12px;margin:5px 0}}button{{background:#126664;color:white;border:0;border-radius:6px;cursor:pointer}}a{{color:#126664}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}label{{display:block}}img{{max-width:100%;border:1px solid #aaa}}.notice{{padding:12px;background:#fff1ce}}dt{{font-weight:bold}}dd{{margin:0 0 12px}}</style>
-    <h1>{html.escape(title)}</h1>{body}</html>''',status_code=status_code,headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer',
+    <h1>{html.escape(title)}</h1>{body}</html>''',status_code=status_code,headers={'Cache-Control':'no-store','Referrer-Policy':'same-origin',
     'Content-Security-Policy':f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",'X-Content-Type-Options':'nosniff'})
 
 
@@ -57,7 +58,17 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
     issuer=s.issuer if s.mode=='live' else s.public_url
     bootstrap=Bootstrap() if s.mode=='local' else None
     oauth_kwargs={} if s.mode=='local' else {'token_verifier':verifier,'auth':AuthSettings(issuer_url=AnyHttpUrl(issuer),resource_server_url=AnyHttpUrl(s.resource),required_scopes=['myclub:read'],validate_token_resource=True)}
-    mcp=FastMCP('PPJ myClub',instructions='Only PPJ training attendance is supported. Prepare changes and give the human the confirmation URL; never claim success until status is succeeded. Pending is not success. Unknown results must be reconciled without resubmitting.',
+    instructions=(
+        'Only PPJ training attendance is supported. '
+        'When the user asks for upcoming trainings, present the trainings clearly first before preparing any change. '
+        'prepare_attendance_change renders an inline confirmation card with both Yes and No buttons in MCP Apps clients (like Antigravity): '
+        'tell the user to click Yes or No on the card, and do not mention the browser URL or ask them to prepare a separate step for No. '
+        'Only give confirmation_url if the client is text-only/TUI (like OpenCode) with no inline card, or if the user asks for a browser link. '
+        'Never claim success until status is succeeded. Pending is not success. Unknown results must be reconciled without resubmitting.'
+    )
+    if s.mode=='local' and s.auto_confirm:
+        instructions='Only PPJ training attendance is supported. When commit_attendance_change is available, always summarize the member, event, date/time, and target attendance change and ask the user to confirm in chat before calling commit_attendance_change. Never claim success until status is succeeded. Unknown results must be reconciled without resubmitting.'
+    mcp=FastMCP('PPJ myClub',instructions=instructions,
         **oauth_kwargs,
         stateless_http=True,json_response=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,allowed_hosts=[__import__('urllib.parse',fromlist=['urlsplit']).urlsplit(s.public_url).netloc],allowed_origins=[s.public_url]))
@@ -84,11 +95,30 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         """List PPJ training events for one member and an inclusive YYYY-MM-DD range, at most 31 days. Times include Europe/Helsinki offsets. Non-training activities are excluded. If complete=false, explicitly warn the user that results are partial."""
         return await service.events(actor(),member_id,start_date,end_date)
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,idempotentHint=True))
+    CONFIRM_APP_URI='ui://myclub/confirm-attendance.html'
+    CONFIRM_APP_HTML=(Path(__file__).resolve().parent/'static'/'confirm.html').read_text(encoding='utf-8')
+
+    @mcp.resource(CONFIRM_APP_URI,name='myClub attendance confirmation',mime_type='text/html;profile=mcp-app',meta={'ui':{'prefersBorder':True}})
+    def confirm_app_html() -> str:
+        return CONFIRM_APP_HTML
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,idempotentHint=True),meta={'ui':{'resourceUri':CONFIRM_APP_URI}})
     @tool_errors
     async def prepare_attendance_change(member_id: str,event_id: str,target: str,request_key: str) -> dict:
-        """Prepare ONE training attendance change (target yes/no). Use a stable request_key for retries. Returns a human confirmation URL, never confirmation itself. No myClub write occurs here."""
+        """Prepare ONE training attendance change (target yes/no). Use a stable request_key for retries. Renders an inline Yes/No confirmation card in MCP Apps clients, and returns confirmation_url as fallback for TUI/browser clients. No myClub write occurs here."""
         return await service.prepare(actor(),member_id,event_id,target,request_key)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=True,idempotentHint=True),meta={'ui':{'visibility':['app']}})
+    @tool_errors
+    async def confirm_attendance_from_app(operation_id: str,target: str | None=None) -> dict:
+        """App-only: queue a prepared attendance change (yes or no) from the inline confirmation card."""
+        return await service.enqueue_confirm(actor(),operation_id,target=target)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True),meta={'ui':{'visibility':['app']}})
+    @tool_errors
+    async def refresh_attendance_from_app(operation_id: str) -> dict:
+        """App-only: fetch the live attendance status from myClub for the inline confirmation card."""
+        return await service.refresh(actor(),operation_id)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     @tool_errors
@@ -354,9 +384,10 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
             lease.close(); raise RuntimeError('Only one application worker may use this database.')
         try:
             store.db.execute("UPDATE operations SET status='unknown',detail='Service restarted during execution; read-only reconciliation required.' WHERE status='executing'")
+            store.db.execute("UPDATE operations SET status='failed',detail='Service restarted before execution; nothing submitted.' WHERE status='queued'")
             async with mcp.session_manager.run(): yield
         finally:
-            await adapter.close(); store.close(); lease.close()
+            await service.close(); await adapter.close(); store.close(); lease.close()
 
     from mcp.server.auth.routes import create_protected_resource_routes
     metadata_routes=[] if s.mode=='local' else create_protected_resource_routes(AnyHttpUrl(s.resource),[AnyHttpUrl(issuer)],scopes_supported=['myclub:read','myclub:write'],resource_name='PPJ myClub')

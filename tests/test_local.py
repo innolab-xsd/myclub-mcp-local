@@ -59,7 +59,7 @@ def test_local_portal_bootstrap_one_time_csrf_and_no_oauth(tmp_path):
         assert c.get('/account',follow_redirects=False).status_code==303
         response=c.get('/local/bootstrap')
         assert token not in response.text
-        assert response.headers['referrer-policy']=='no-referrer'
+        assert response.headers['referrer-policy']=='same-origin'
         assert response.headers['cache-control']=='no-store'
         code=csrf(response)
         assert c.post('/local/bootstrap',data={'token':token,'csrf':'wrong'},headers={'Origin':s.public_url}).status_code==400
@@ -195,9 +195,9 @@ def test_account_shows_write_toggle_and_pending(tmp_path):
         assert 'Confirm now' in html or 'No pending confirmations' in html
 
 
-def test_page_referrer_policy_is_no_referrer(tmp_path):
+def test_page_referrer_policy_is_same_origin(tmp_path):
     s = make_local(tmp_path)
     with local_client(create_app(s, adapter_factory=DemoAdapter)) as c:
-        assert c.get('/').headers['referrer-policy'] == 'no-referrer'
+        assert c.get('/').headers['referrer-policy'] == 'same-origin'
 
 

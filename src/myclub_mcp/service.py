@@ -17,6 +17,8 @@ class Service:
         self.store, self.adapter, self.base_url = store, adapter, base_url.rstrip('/')
         self.clock, self.ttl, self.runtime = clock, ttl, runtime
         self.locks: dict[str, asyncio.Lock] = {}
+        self.queues: dict[str, asyncio.Queue[tuple[Principal, str]]] = {}
+        self.workers: dict[str, asyncio.Task] = {}
 
     def _ttl(self) -> int:
         return self.runtime.preview_ttl_seconds if self.runtime is not None else self.ttl
@@ -128,13 +130,29 @@ class Service:
         if event.member_id != member or event.id != eid:
             raise DomainError("myClub returned a different member or event. No change made.")
 
-    async def confirm(self, p: Principal, oid: str):
+    async def confirm(self, p: Principal, oid: str, *, target: str | None = None):
         p.require('myclub:write')
+        if target is not None and target not in ('yes', 'no'):
+            raise DomainError("Target must be yes/no.")
+        if target is not None:
+            row = self.operation(p, oid, owner_only=True)
+            if row['status'] == 'succeeded' and row['target'] != target:
+                new_op = await self.prepare(p, row['member'], row['event'], target, f"{row['request_key']}:{target}"[:128])
+                if new_op['status'] != 'pending':
+                    return new_op
+                oid = new_op['operation_id']
         async with self.lock(p.user_id):
             self.authorize(p, 'myclub:write')
             row = self.operation(p,oid,owner_only=True)
-            if row['status'] != 'pending':
+            if row['status'] not in ('pending', 'queued'):
                 return self.result(row)
+            if target is not None and row['target'] != target:
+                preview = json.loads(row['preview'])
+                preview['target'] = target
+                self.store.db.execute("UPDATE operations SET target=?, preview=? WHERE id=?", (target, json.dumps(preview), oid))
+                row = self.operation(p, oid, owner_only=True)
+                if preview.get('attendance') == target:
+                    return self._finish(oid, 'succeeded', 'Already in the requested state; no change made.')
             if not self.store.allowed(row['user'],row['client']):
                 return self._finish(oid,'failed','The requesting client was revoked.')
             if self.clock() >= row['expires']:
@@ -157,7 +175,7 @@ class Service:
                 return self._finish(oid,'failed','Confirmation expired during validation. Nothing submitted.')
             # Compare-and-swap persists before any click; the partial unique index serializes writes.
             try:
-                changed = self.store.db.execute("UPDATE operations SET status='executing' WHERE id=? AND status='pending'",(oid,)).rowcount
+                changed = self.store.db.execute("UPDATE operations SET status='executing' WHERE id=? AND status IN ('pending','queued')",(oid,)).rowcount
             except sqlite3.IntegrityError as exc:
                 raise DomainError("Another operation is executing.") from exc
             if not changed:
@@ -188,6 +206,84 @@ class Service:
                               (result['operation_id'],))
         self.store.db.commit()
         return self.result(self.operation(p, result['operation_id'], owner_only=True))
+
+    async def refresh(self, p: Principal, oid: str):
+        """App-only: fetch live attendance from myClub for an existing operation."""
+        self.authorize(p, 'myclub:read')
+        async with self.lock(p.user_id):
+            self.authorize(p, 'myclub:read')
+            row = self.operation(p, oid, owner_only=True)
+            event = await self.adapter.event(p.user_id, row['member'], row['event'])
+            self._identity(event, row['member'], row['event'])
+            res = self.result(row)
+            res['observed'] = asdict(event)
+            return res
+
+    async def enqueue_confirm(self, p: Principal, oid: str, *, target: str | None = None):
+        """Mark an operation queued and process it on the user's background worker."""
+        p.require('myclub:write')
+        self.authorize(p, 'myclub:write')
+        if target is not None and target not in ('yes', 'no'):
+            raise DomainError("Target must be yes/no.")
+        row = self.operation(p, oid, owner_only=True)
+        if row['status'] == 'succeeded' and target is not None and row['target'] != target:
+            new_op = await self.prepare(p, row['member'], row['event'], target, f"{row['request_key']}:{target}"[:128])
+            if new_op['status'] != 'pending':
+                return new_op
+            oid = new_op['operation_id']
+            row = self.operation(p, oid, owner_only=True)
+        if row['status'] != 'pending':
+            return self.result(row)
+        if self.store.db.execute("SELECT 1 FROM operations WHERE user=? AND status='unknown'", (p.user_id,)).fetchone():
+            raise AppError('UNKNOWN_RESULT', 'An earlier operation has an unknown result.', next='Call reconcile_operation before confirming another change.')
+        if self.clock() >= row['expires']:
+            return self._finish(oid, 'failed', 'Confirmation expired. Request a fresh preview.')
+        if target is not None and row['target'] != target:
+            preview = json.loads(row['preview'])
+            preview['target'] = target
+            self.store.db.execute("UPDATE operations SET target=?, preview=? WHERE id=?", (target, json.dumps(preview), oid))
+            if preview.get('attendance') == target:
+                return self._finish(oid, 'succeeded', 'Already in the requested state; no change made.')
+        self.store.db.execute("UPDATE operations SET status='queued', detail='Queued for myClub update…' WHERE id=? AND status='pending'", (oid,))
+        queue = self.queues.setdefault(p.user_id, asyncio.Queue())
+        await queue.put((p, oid))
+        worker = self.workers.get(p.user_id)
+        if worker is None or worker.done():
+            self.workers[p.user_id] = asyncio.create_task(self._run_queue(p.user_id))
+        return self.result(self.operation(p, oid, owner_only=True))
+
+    async def _run_queue(self, user_id: str) -> None:
+        queue = self.queues[user_id]
+        while not queue.empty():
+            p, oid = await queue.get()
+            try:
+                if self.store.db.execute("SELECT 1 FROM operations WHERE user=? AND status='unknown'", (user_id,)).fetchone():
+                    row = self.operation(p, oid, owner_only=True)
+                    if row['status'] == 'queued':
+                        self._finish(oid, 'failed', 'Stopped queue because an earlier operation has an unknown result.')
+                    continue
+                await self.confirm(p, oid)
+            except Exception as exc:
+                try:
+                    row = self.operation(p, oid, owner_only=True)
+                    if row['status'] == 'queued':
+                        self._finish(oid, 'failed', str(exc) or 'Background confirmation failed.')
+                except Exception:
+                    pass
+            finally:
+                queue.task_done()
+
+    async def close(self) -> None:
+        for task in list(self.workers.values()):
+            if not task.done():
+                task.cancel()
+        for task in list(self.workers.values()):
+            try:
+                await task
+            except BaseException:
+                pass
+        self.workers.clear()
+        self.queues.clear()
 
     async def reconcile(self,p: Principal,oid: str):
         self.authorize(p,'myclub:read')

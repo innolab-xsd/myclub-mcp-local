@@ -156,3 +156,42 @@ def test_commit_prepare_then_confirm_and_mark_detail(rig):
     row = service.store.db.execute('SELECT detail FROM operations WHERE id=?', (result['operation_id'],)).fetchone()
     assert '[auto-confirmed (local dev)]' in row['detail']
 
+
+def test_confirm_allows_switching_target_from_card(rig):
+    service, adapter, p = rig
+    with_runtime(service, live_writes=True)
+    prep = asyncio.run(service.prepare(p, 'demo-member', 'demo-training', 'yes', 'switch-1'))
+    assert prep['status'] == 'pending'
+    confirmed = asyncio.run(service.confirm(p, prep['operation_id'], target='no'))
+    assert confirmed['status'] == 'succeeded'
+    assert confirmed['preview']['target'] == 'no'
+    assert confirmed['observed']['attendance'] == 'no'
+    # Switching again on a succeeded operation creates and confirms the opposite choice.
+    switched = asyncio.run(service.confirm(p, prep['operation_id'], target='yes'))
+    assert switched['status'] == 'succeeded'
+    assert switched['preview']['target'] == 'yes'
+    assert switched['observed']['attendance'] == 'yes'
+
+
+async def test_enqueue_confirm_processes_sequentially_in_background(rig):
+    service, adapter, p = rig
+    with_runtime(service, live_writes=True)
+    first = await service.prepare(p, 'demo-member', 'demo-training', 'yes', 'q-1')
+    second = await service.prepare(p, 'demo-member', 'demo-training', 'no', 'q-2')
+    r1 = await service.enqueue_confirm(p, first['operation_id'])
+    r2 = await service.enqueue_confirm(p, second['operation_id'])
+    assert r1['status'] == 'queued'
+    assert r2['status'] == 'queued'
+    for _ in range(50):
+        s1 = service.result(service.operation(p, first['operation_id']))
+        s2 = service.result(service.operation(p, second['operation_id']))
+        if s1['status'] == 'succeeded' and s2['status'] in ('succeeded', 'failed'):
+            break
+        await asyncio.sleep(0.01)
+    assert s1['status'] == 'succeeded'
+    assert s2['status'] == 'failed'
+    assert 'changed' in s2['detail']
+    await service.close()
+
+
+

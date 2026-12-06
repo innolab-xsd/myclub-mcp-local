@@ -438,7 +438,37 @@ class PlaywrightAdapter:
             link=page.locator(f'a[href^="/flow/events/{event}/edit"]').filter(has_text=re.compile('^'+re.escape(label)+'$'))
             if await link.count()!=1:
                 raise DomainError('Attendance control was not uniquely found.')
-            await link.click()
+            async with page.expect_response(
+                lambda r: f'/flow/events/{event}/edit' in r.url and r.request.resource_type in ('document', 'xhr', 'fetch'),
+                timeout=10000,
+            ) as resp_info:
+                await link.click()
+            resp = await resp_info.value
+            if resp.status >= 400:
+                raise DomainError(f'myClub rejected attendance update (HTTP {resp.status}).')
+            modal_form = page.locator(f'#event-modal form[action="/flow/events/{event}"]')
+            try:
+                await modal_form.wait_for(state='visible', timeout=1500)
+            except Exception:
+                modal_form = None
+            if modal_form is not None:
+                save_btn = modal_form.locator('.modal-footer button, .modal-footer input[type="submit"]').filter(has_text=re.compile(r'Tallenna|Save'))
+                if await save_btn.count() == 0:
+                    save_btn = modal_form.locator('.modal-footer [type="submit"]')
+                if await save_btn.count() != 1:
+                    raise DomainError('Attendance modal save button was not uniquely found.')
+                async with page.expect_response(
+                    lambda r: f'/flow/events/{event}' in r.url and r.request.method in ('POST', 'PATCH', 'PUT') and r.request.resource_type in ('document', 'xhr', 'fetch'),
+                    timeout=10000,
+                ) as save_info:
+                    await save_btn.click()
+                save_resp = await save_info.value
+                if save_resp.status >= 400:
+                    raise DomainError(f'myClub rejected attendance update (HTTP {save_resp.status}).')
+            try:
+                await page.wait_for_load_state('networkidle', timeout=5000)
+            except Exception:
+                pass
             # No assumption that click success means persistence; Service calls verify next.
             await self._refresh_state(user,context)
         finally: await context.close()
