@@ -328,20 +328,24 @@ Portal sign-in survives a restart (server-side sessions). The one-time `/local/b
 
 ## Quick onboarding (local)
 
-1. Install the client package (one time — auto-starts the local server in the background when needed, so you don't need to keep a terminal open):
-   - **Antigravity (plugin + inline Yes/No confirmation cards):**
-     ```sh
-     .venv/bin/python -m myclub_mcp.local --setup-antigravity
-     ```
-     Then click **Refresh** under **Additional Options (...) > MCP Servers**.
-   - **OpenCode (stdio + browser confirmation):**
-     ```sh
-     .venv/bin/python -m myclub_mcp.local --setup-opencode
-     ```
+### Path A — No Terminal (macOS `.app` + Browser)
+
+1. Build the double-clickable app once (`./scripts/build-macos-app.sh`), or double-click **`PPJ myClub MCP.app`** in Finder.
+2. It starts the background server and opens the portal in your browser automatically.
+3. Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**.
+4. Under **Connect an AI client** on `/account`, click **Install for Antigravity**, **Install for Cursor**, or **Install for OpenCode**, then refresh MCP in your client.
+
+### Path B — Command Line
+
+1. Install the client package (one time — auto-starts the local server in the background when needed):
+   ```sh
+   .venv/bin/python -m myclub_mcp.local --setup-antigravity   # or --setup-cursor / --setup-opencode
+   ```
+   Then click **Refresh** under **Additional Options (...) > MCP Servers** in Antigravity (or reload MCP in Cursor).
 2. On first use (or if your myClub session expired), start/open the local portal to connect myClub:
    ```sh
    ./scripts/start-local.sh --enable-writes
    ```
-   Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**. After that, the plugin auto-starts the server whenever needed.
+   Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**. After that, the client plugin/bridge auto-starts the server whenever needed.
 
 

@@ -89,6 +89,21 @@ def install_opencode(state_dir: Path | None = None, port: int = 8765, config_pat
     return target
 
 
+def install_cursor(state_dir: Path | None = None, port: int = 8765, config_path: Path | None = None) -> Path:
+    target = config_path or (Path.home() / '.cursor' / 'mcp.json')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = _load_json(target)
+    servers = data.setdefault('mcpServers', {})
+    args = ['-m', 'myclub_mcp.stdio_bridge']
+    if port != 8765:
+        args += ['--url', f'http://127.0.0.1:{port}/mcp']
+    if state_dir is not None and state_dir != default_state_dir():
+        args += ['--state-dir', str(state_dir)]
+    servers['myclub-local'] = {'command': sys.executable, 'args': args}
+    target.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+    return target
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description='Run the real myClub adapter locally with loopback-only access.')
     parser.add_argument('--state-dir',type=Path,default=default_state_dir())
@@ -96,8 +111,9 @@ def main(argv=None):
     parser.add_argument('--enable-writes',action='store_true',help='Explicitly enable real myClub attendance changes; human browser confirmation is still required.')
     parser.add_argument('--auto-confirm',action='store_true',help='Local dev only: let the MCP tool prepare and confirm immediately. Requires --enable-writes.')
     parser.add_argument('--opencode',action='store_true',help='Launch installed OpenCode with the saved MCP bearer token in its environment; server must already be running.')
-    parser.add_argument('--setup-antigravity',action='store_true',help='Register myclub-local in ~/.gemini/config/mcp_config.json and exit.')
+    parser.add_argument('--setup-antigravity',action='store_true',help='Register myclub-local in ~/.gemini/config/plugins/myclub and exit.')
     parser.add_argument('--setup-opencode',action='store_true',help='Register myclub-local in ~/.config/opencode/opencode.json and exit.')
+    parser.add_argument('--setup-cursor',action='store_true',help='Register myclub-local in ~/.cursor/mcp.json and exit.')
     parser.add_argument('--no-open',action='store_true',help='Do not auto-open the one-time portal link on first run.')
     args=parser.parse_args(argv)
     if not 1024<=args.port<=65535: parser.error('--port must be 1024–65535')
@@ -110,6 +126,10 @@ def main(argv=None):
     if args.setup_opencode:
         path=install_opencode(state,args.port)
         print(f'Configured OpenCode MCP in {path}',flush=True)
+        return 0
+    if args.setup_cursor:
+        path=install_cursor(state,args.port)
+        print(f'Configured Cursor MCP in {path}',flush=True)
         return 0
     creds=load_secrets(state)
     env=os.environ.copy()

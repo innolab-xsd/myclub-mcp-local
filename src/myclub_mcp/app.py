@@ -251,7 +251,32 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         rows=''.join(f'<li><a href="/operations/{html.escape(r["id"])}">{html.escape(r["request_key"])}</a> — expires in {max(0,int(r["expires"]-time.time()))}s <form method="post" action="/account/confirm">{hidden(request)}<input type="hidden" name="oid" value="{html.escape(r["id"])}"><button>Confirm now</button></form></li>' for r in pending) or '<li>No pending confirmations</li>'
         history=''.join(f'<li>{html.escape(r["request_key"])}: {html.escape(r["status"])}</li>' for r in store.db.execute("SELECT * FROM operations WHERE user=? AND status!='pending' ORDER BY created DESC LIMIT 10",(p.user_id,)).fetchall())
         auto='<p class="notice">Auto-confirm is ON (local dev).</p>' if runtime.auto_confirm else ''
-        return page('Account',f'<p class="notice">{"DEMO: no real myClub account is used." if s.mode=="demo" else "myClub session stays encrypted on this server. Passwords are not saved."}</p>{auto}<p>Saved connection: {connected}</p><p>{toggle}</p>{writes}<form method="post" action="/account/connect">{hidden(request)}<button>{"Reconnect" if connected else "Connect myClub"}</button></form><form method="post" action="/account/disconnect">{hidden(request)}<button>Disconnect myClub and erase saved session</button></form>{grants}<h2>Pending confirmations</h2><ul>{rows}</ul><h2>Recent</h2><ul>{history}</ul><form method="post" action="/auth/logout">{hidden(request)}<button>Sign out of this portal</button></form>')
+        setup_notice='<p class="notice">'+html.escape(request.query_params.get('setup_msg',''))+'</p>' if request.query_params.get('setup_msg') else ''
+        client_setup=''
+        if s.mode=='local':
+            client_setup=f'<h2>Connect an AI client</h2><p>One-click setup (then refresh MCP in your client):</p><form method="post" action="/account/setup/antigravity">{hidden(request)}<button>Install for Antigravity</button></form><form method="post" action="/account/setup/cursor">{hidden(request)}<button>Install for Cursor</button></form><form method="post" action="/account/setup/opencode">{hidden(request)}<button>Install for OpenCode</button></form>'
+        return page('Account',f'{setup_notice}<p class="notice">{"DEMO: no real myClub account is used." if s.mode=="demo" else "myClub session stays encrypted on this server. Passwords are not saved."}</p>{auto}<p>Saved connection: {connected}</p><p>{toggle}</p>{writes}<form method="post" action="/account/connect">{hidden(request)}<button>{"Reconnect" if connected else "Connect myClub"}</button></form><form method="post" action="/account/disconnect">{hidden(request)}<button>Disconnect myClub and erase saved session</button></form>{grants}{client_setup}<h2>Pending confirmations</h2><ul>{rows}</ul><h2>Recent</h2><ul>{history}</ul><form method="post" action="/auth/logout">{hidden(request)}<button>Sign out of this portal</button></form>')
+
+    async def setup_client(request):
+        if s.mode!='local': raise DomainError('Client setup is only available in local mode.')
+        p=web_actor(request); await form(request); service.authorize(p,'myclub:read')
+        client=request.path_params['client']
+        from urllib.parse import quote, urlsplit
+        from .local import install_antigravity, install_cursor, install_opencode
+        port=urlsplit(s.public_url).port or 8765
+        state_dir=s.db_path.parent
+        if client=='antigravity':
+            install_antigravity(state_dir,port)
+            msg='Installed Antigravity plugin. Click Refresh under MCP Servers in Antigravity.'
+        elif client=='cursor':
+            install_cursor(state_dir,port)
+            msg='Installed Cursor MCP config (~/.cursor/mcp.json). Reload Cursor MCP servers.'
+        elif client=='opencode':
+            install_opencode(state_dir,port)
+            msg='Installed OpenCode MCP config (~/.config/opencode/opencode.json).'
+        else:
+            raise DomainError('Unknown client.')
+        return RedirectResponse('/account?setup_msg='+quote(msg),303)
 
     async def writes(request):
         if s.mode!='local': raise AppError('WRITES_DISABLED','Writing is controlled by the operator in this mode.',next='Ask the operator.')
@@ -397,7 +422,7 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
 
     from mcp.server.auth.routes import create_protected_resource_routes
     metadata_routes=[] if s.mode=='local' else create_protected_resource_routes(AnyHttpUrl(s.resource),[AnyHttpUrl(issuer)],scopes_supported=['myclub:read','myclub:write'],resource_name='PPJ myClub')
-    routes=metadata_routes+[Route('/local/bootstrap',local_bootstrap,methods=['GET','POST']),Route('/',home),Route('/health',lambda r:JSONResponse({'ok':True,'mode':s.mode})),Route('/auth/login',login),Route('/auth/callback',callback),Route('/auth/logout',logout,methods=['POST']),Route('/account',account),Route('/account/connect',connect,methods=['POST']),Route('/account/disconnect',disconnect,methods=['POST']),Route('/account/restore',restore,methods=['POST']),Route('/account/writes',writes,methods=['POST']),Route('/account/confirm',confirm_pending,methods=['POST']),Route('/operations/{oid}',operation),Route('/operations/{oid}/confirm',confirm,methods=['POST']),Route('/connection/browser',remote_browser),Route('/connection/screenshot',remote_screenshot),Route('/connection/input',remote_input,methods=['POST']),Route('/connection/finish',finish_login,methods=['POST']),Route('/connection/cancel',cancel_login,methods=['POST']),Mount('/',app=mcp_app)]
+    routes=metadata_routes+[Route('/local/bootstrap',local_bootstrap,methods=['GET','POST']),Route('/',home),Route('/health',lambda r:JSONResponse({'ok':True,'mode':s.mode})),Route('/auth/login',login),Route('/auth/callback',callback),Route('/auth/logout',logout,methods=['POST']),Route('/account',account),Route('/account/connect',connect,methods=['POST']),Route('/account/disconnect',disconnect,methods=['POST']),Route('/account/restore',restore,methods=['POST']),Route('/account/writes',writes,methods=['POST']),Route('/account/confirm',confirm_pending,methods=['POST']),Route('/account/setup/{client}',setup_client,methods=['POST']),Route('/operations/{oid}',operation),Route('/operations/{oid}/confirm',confirm,methods=['POST']),Route('/connection/browser',remote_browser),Route('/connection/screenshot',remote_screenshot),Route('/connection/input',remote_input,methods=['POST']),Route('/connection/finish',finish_login,methods=['POST']),Route('/connection/cancel',cancel_login,methods=['POST']),Mount('/',app=mcp_app)]
     app=Starlette(routes=routes,lifespan=lifespan,exception_handlers={DomainError:error})
     app.add_middleware(SessionMiddleware,secret_key=s.session_secret,session_cookie='myclub_portal',https_only=s.mode=='live',same_site='lax',max_age=SESSION_TTL)
     if s.mode=='local': app.add_middleware(LocalBoundary,origin=s.public_url)

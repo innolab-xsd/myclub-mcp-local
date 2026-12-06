@@ -218,6 +218,25 @@ def test_client_setup_merges_existing_config(tmp_path):
     assert oc_data['mcp']['servers']['myclub-local']['type'] == 'local'
     assert '--url' in oc_data['mcp']['servers']['myclub-local']['command']
 
+    cur_cfg = tmp_path / 'cursor.json'
+    from myclub_mcp.local import install_cursor
+    install_cursor(tmp_path / 'state', port=8765, config_path=cur_cfg)
+    cur_data = json.loads(cur_cfg.read_text())
+    assert cur_data['mcpServers']['myclub-local']['args'] == ['-m', 'myclub_mcp.stdio_bridge', '--state-dir', str(tmp_path / 'state')]
+
+
+def test_account_shows_client_setup_buttons_in_local_mode(tmp_path):
+    s = make_local(tmp_path)
+    with local_client(create_app(s, adapter_factory=DemoAdapter)) as c:
+        code = csrf(c.get('/local/bootstrap'))
+        c.post('/local/bootstrap', data={'csrf': code, 'token': c.app.state.bootstrap.token},
+               headers={'origin': s.public_url}, follow_redirects=False)
+        html = c.get('/account').text
+        assert '/account/setup/antigravity' in html
+        assert '/account/setup/cursor' in html
+        assert '/account/setup/opencode' in html
+
+
 
 
 
