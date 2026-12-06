@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from pathlib import Path
 
 import httpx
@@ -56,7 +57,14 @@ def main(argv=None) -> int:
     parser.add_argument('--url', default='http://127.0.0.1:8765/mcp')
     parser.add_argument('--state-dir', type=Path, default=default_state_dir())
     args = parser.parse_args(argv)
-    asyncio.run(run_bridge(args.url, args.state_dir))
+    try:
+        asyncio.run(run_bridge(args.url, args.state_dir))
+    except BaseException as exc:
+        text = repr(exc)
+        if 'ConnectError' in text or 'Connection refused' in text or 'Errno 61' in text:
+            print(f'Cannot reach local myclub-mcp at {args.url}. Start it first with ./scripts/start-local.sh --enable-writes.', file=sys.stderr)
+            return 1
+        raise
     return 0
 
 

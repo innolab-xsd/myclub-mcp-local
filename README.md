@@ -326,3 +326,23 @@ Errors return a JSON `code` and `next`. `UNKNOWN_RESULT` means call `reconcile_o
 
 Portal sign-in survives a restart (server-side sessions). The one-time `/local/bootstrap` link is only needed for a new browser, not after a restart.
 
+## Quick onboarding (local)
+
+1. Start the server (auto-detects Python 3.12+, sets up `.venv` + Chromium, and opens the portal link on first run):
+   ```sh
+   ./scripts/start-local.sh --enable-writes
+   ```
+   Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**.
+2. Register `myclub-local` in your client (one time):
+   - **Antigravity (inline Yes/No confirmation cards):**
+     ```sh
+     .venv/bin/python -m myclub_mcp.local --setup-antigravity
+     ```
+     Then click **Refresh** under **Additional Options (...) > MCP Servers**.
+   - **OpenCode (TUI + browser confirmation):**
+     ```sh
+     .venv/bin/python -m myclub_mcp.local --setup-opencode
+     ./scripts/start-opencode.sh
+     ```
+
+

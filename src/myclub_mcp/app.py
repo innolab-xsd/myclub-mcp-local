@@ -407,11 +407,17 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
 
 
 def main():
+    import os
+    import threading
     import uvicorn
+    import webbrowser
     settings=Settings.from_env()
     app=create_app(settings)
     if settings.mode=='local':
-        print('One-time local portal link (expires in 10 minutes; do not share): '+settings.public_url+'/local/bootstrap#'+app.state.bootstrap.token,flush=True)
+        bootstrap_url=settings.public_url+'/local/bootstrap#'+app.state.bootstrap.token
+        print('One-time local portal link (expires in 10 minutes; do not share): '+bootstrap_url,flush=True)
+        if os.environ.get('LOCAL_AUTO_OPEN','false').lower()=='true' and app.state.service.store.connection(identity('local','local-owner')) is None:
+            threading.Timer(1.0,webbrowser.open,args=(bootstrap_url,)).start()
     from urllib.parse import urlsplit
     port=urlsplit(settings.public_url).port or (443 if settings.public_url.startswith('https:') else 8000)
     uvicorn.run(app,host='127.0.0.1' if settings.mode in ('demo','local') else '0.0.0.0',port=port if settings.mode=='local' else 8000,workers=1,access_log=False,proxy_headers=settings.mode!='local')
