@@ -104,6 +104,26 @@ def install_cursor(state_dir: Path | None = None, port: int = 8765, config_path:
     return target
 
 
+def install_claude(state_dir: Path | None = None, port: int = 8765, config_path: Path | None = None) -> Path:
+    if config_path is not None:
+        target = config_path
+    elif sys.platform == 'darwin':
+        target = Path.home() / 'Library' / 'Application Support' / 'Claude' / 'claude_desktop_config.json'
+    else:
+        target = Path.home() / '.config' / 'Claude' / 'claude_desktop_config.json'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = _load_json(target)
+    servers = data.setdefault('mcpServers', {})
+    args = ['-m', 'myclub_mcp.stdio_bridge']
+    if port != 8765:
+        args += ['--url', f'http://127.0.0.1:{port}/mcp']
+    if state_dir is not None and state_dir != default_state_dir():
+        args += ['--state-dir', str(state_dir)]
+    servers['myclub-local'] = {'command': sys.executable, 'args': args}
+    target.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+    return target
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description='Run the real myClub adapter locally with loopback-only access.')
     parser.add_argument('--state-dir',type=Path,default=default_state_dir())
@@ -112,6 +132,7 @@ def main(argv=None):
     parser.add_argument('--auto-confirm',action='store_true',help='Local dev only: let the MCP tool prepare and confirm immediately. Requires --enable-writes.')
     parser.add_argument('--opencode',action='store_true',help='Launch installed OpenCode with the saved MCP bearer token in its environment; server must already be running.')
     parser.add_argument('--setup-antigravity',action='store_true',help='Register myclub-local in ~/.gemini/config/plugins/myclub and exit.')
+    parser.add_argument('--setup-claude',action='store_true',help='Register myclub-local in Claude Desktop config and exit.')
     parser.add_argument('--setup-opencode',action='store_true',help='Register myclub-local in ~/.config/opencode/opencode.json and exit.')
     parser.add_argument('--setup-cursor',action='store_true',help='Register myclub-local in ~/.cursor/mcp.json and exit.')
     parser.add_argument('--no-open',action='store_true',help='Do not auto-open the one-time portal link on first run.')
@@ -122,6 +143,10 @@ def main(argv=None):
     if args.setup_antigravity:
         path=install_antigravity(state,args.port)
         print(f'Installed Antigravity plugin in {path}',flush=True)
+        return 0
+    if args.setup_claude:
+        path=install_claude(state,args.port)
+        print(f'Configured Claude Desktop MCP in {path}',flush=True)
         return 0
     if args.setup_opencode:
         path=install_opencode(state,args.port)

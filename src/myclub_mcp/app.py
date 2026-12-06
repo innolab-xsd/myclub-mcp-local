@@ -254,7 +254,7 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         setup_notice='<p class="notice">'+html.escape(request.query_params.get('setup_msg',''))+'</p>' if request.query_params.get('setup_msg') else ''
         client_setup=''
         if s.mode=='local':
-            client_setup=f'<h2>Connect an AI client</h2><p>One-click setup (then refresh MCP in your client):</p><form method="post" action="/account/setup/antigravity">{hidden(request)}<button>Install for Antigravity</button></form><form method="post" action="/account/setup/cursor">{hidden(request)}<button>Install for Cursor</button></form><form method="post" action="/account/setup/opencode">{hidden(request)}<button>Install for OpenCode</button></form>'
+            client_setup=f'<h2>Connect an AI client</h2><p>One-click setup (then refresh/restart MCP in your client):</p><form method="post" action="/account/setup/antigravity">{hidden(request)}<button>Install for Antigravity</button></form><form method="post" action="/account/setup/claude">{hidden(request)}<button>Install for Claude Desktop</button></form><form method="post" action="/account/setup/cursor">{hidden(request)}<button>Install for Cursor</button></form><form method="post" action="/account/setup/opencode">{hidden(request)}<button>Install for OpenCode</button></form>'
         return page('Account',f'{setup_notice}<p class="notice">{"DEMO: no real myClub account is used." if s.mode=="demo" else "myClub session stays encrypted on this server. Passwords are not saved."}</p>{auto}<p>Saved connection: {connected}</p><p>{toggle}</p>{writes}<form method="post" action="/account/connect">{hidden(request)}<button>{"Reconnect" if connected else "Connect myClub"}</button></form><form method="post" action="/account/disconnect">{hidden(request)}<button>Disconnect myClub and erase saved session</button></form>{grants}{client_setup}<h2>Pending confirmations</h2><ul>{rows}</ul><h2>Recent</h2><ul>{history}</ul><form method="post" action="/auth/logout">{hidden(request)}<button>Sign out of this portal</button></form>')
 
     async def setup_client(request):
@@ -262,12 +262,15 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         p=web_actor(request); await form(request); service.authorize(p,'myclub:read')
         client=request.path_params['client']
         from urllib.parse import quote, urlsplit
-        from .local import install_antigravity, install_cursor, install_opencode
+        from .local import install_antigravity, install_claude, install_cursor, install_opencode
         port=urlsplit(s.public_url).port or 8765
         state_dir=s.db_path.parent
         if client=='antigravity':
             install_antigravity(state_dir,port)
             msg='Installed Antigravity plugin. Click Refresh under MCP Servers in Antigravity.'
+        elif client=='claude':
+            install_claude(state_dir,port)
+            msg='Installed Claude Desktop MCP config. Restart Claude Desktop to load myclub-local.'
         elif client=='cursor':
             install_cursor(state_dir,port)
             msg='Installed Cursor MCP config (~/.cursor/mcp.json). Reload Cursor MCP servers.'

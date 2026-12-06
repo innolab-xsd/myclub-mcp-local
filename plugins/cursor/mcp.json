@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "myclub-local": {
+      "command": "python3",
+      "args": ["-m", "myclub_mcp.stdio_bridge"]
+    }
+  }
+}

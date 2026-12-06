@@ -219,10 +219,15 @@ def test_client_setup_merges_existing_config(tmp_path):
     assert '--url' in oc_data['mcp']['servers']['myclub-local']['command']
 
     cur_cfg = tmp_path / 'cursor.json'
-    from myclub_mcp.local import install_cursor
+    from myclub_mcp.local import install_claude, install_cursor
     install_cursor(tmp_path / 'state', port=8765, config_path=cur_cfg)
     cur_data = json.loads(cur_cfg.read_text())
     assert cur_data['mcpServers']['myclub-local']['args'] == ['-m', 'myclub_mcp.stdio_bridge', '--state-dir', str(tmp_path / 'state')]
+
+    claude_cfg = tmp_path / 'claude_desktop_config.json'
+    install_claude(tmp_path / 'state', port=8765, config_path=claude_cfg)
+    claude_data = json.loads(claude_cfg.read_text())
+    assert claude_data['mcpServers']['myclub-local']['args'] == ['-m', 'myclub_mcp.stdio_bridge', '--state-dir', str(tmp_path / 'state')]
 
 
 def test_account_shows_client_setup_buttons_in_local_mode(tmp_path):
@@ -233,6 +238,7 @@ def test_account_shows_client_setup_buttons_in_local_mode(tmp_path):
                headers={'origin': s.public_url}, follow_redirects=False)
         html = c.get('/account').text
         assert '/account/setup/antigravity' in html
+        assert '/account/setup/claude' in html
         assert '/account/setup/cursor' in html
         assert '/account/setup/opencode' in html
 

@@ -328,24 +328,22 @@ Portal sign-in survives a restart (server-side sessions). The one-time `/local/b
 
 ## Quick onboarding (local)
 
-### Path A — No Terminal (macOS `.app` + Browser)
+### Path A — Browser `/account` setup (no manual config editing)
 
-1. Build the double-clickable app once (`./scripts/build-macos-app.sh`), or double-click **`PPJ myClub MCP.app`** in Finder.
-2. It starts the background server and opens the portal in your browser automatically.
-3. Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**.
-4. Under **Connect an AI client** on `/account`, click **Install for Antigravity**, **Install for Cursor**, or **Install for OpenCode**, then refresh MCP in your client.
-
-### Path B — Command Line
-
-1. Install the client package (one time — auto-starts the local server in the background when needed):
-   ```sh
-   .venv/bin/python -m myclub_mcp.local --setup-antigravity   # or --setup-cursor / --setup-opencode
-   ```
-   Then click **Refresh** under **Additional Options (...) > MCP Servers** in Antigravity (or reload MCP in Cursor).
-2. On first use (or if your myClub session expired), start/open the local portal to connect myClub:
+1. Start/open the local portal once:
    ```sh
    ./scripts/start-local.sh --enable-writes
    ```
-   Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**. After that, the client plugin/bridge auto-starts the server whenever needed.
+2. Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**.
+3. Under **Connect an AI client** on `/account`, click **Install for Antigravity**, **Install for Claude Desktop**, **Install for Cursor**, or **Install for OpenCode**.
+
+### Path B — Command Line / Agent Plugins
+
+1. Register `myclub-local` in your client (auto-starts the local server in the background when needed):
+   ```sh
+   .venv/bin/python -m myclub_mcp.local --setup-antigravity   # or --setup-claude / --setup-cursor / --setup-opencode
+   ```
+   Or use the plugin manifests under `plugins/` (`plugins/antigravity/`, `plugins/claude/`, `plugins/cursor/`, and `plugins/chatgpt/README.md` for hosted `APP_MODE=live`).
+2. On first use (or if your myClub session expired), open the local portal (`./scripts/start-local.sh --enable-writes`) and connect myClub once. After that, the client plugin/bridge auto-starts the server whenever needed.
 
 

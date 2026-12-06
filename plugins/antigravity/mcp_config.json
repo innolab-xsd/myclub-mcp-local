@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "local": {
+      "command": "${PLUGIN_ROOT}/../../.venv/bin/python",
+      "args": ["-m", "myclub_mcp.stdio_bridge"]
+    }
+  }
+}
