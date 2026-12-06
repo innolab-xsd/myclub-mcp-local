@@ -328,21 +328,20 @@ Portal sign-in survives a restart (server-side sessions). The one-time `/local/b
 
 ## Quick onboarding (local)
 
-1. Start the server (auto-detects Python 3.12+, sets up `.venv` + Chromium, and opens the portal link on first run):
-   ```sh
-   ./scripts/start-local.sh --enable-writes
-   ```
-   Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**.
-2. Register `myclub-local` in your client (one time):
-   - **Antigravity (inline Yes/No confirmation cards):**
+1. Install the client package (one time — auto-starts the local server in the background when needed, so you don't need to keep a terminal open):
+   - **Antigravity (plugin + inline Yes/No confirmation cards):**
      ```sh
      .venv/bin/python -m myclub_mcp.local --setup-antigravity
      ```
      Then click **Refresh** under **Additional Options (...) > MCP Servers**.
-   - **OpenCode (TUI + browser confirmation):**
+   - **OpenCode (stdio + browser confirmation):**
      ```sh
      .venv/bin/python -m myclub_mcp.local --setup-opencode
-     ./scripts/start-opencode.sh
      ```
+2. On first use (or if your myClub session expired), start/open the local portal to connect myClub:
+   ```sh
+   ./scripts/start-local.sh --enable-writes
+   ```
+   Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**. After that, the plugin auto-starts the server whenever needed.
 
 

@@ -204,19 +204,20 @@ def test_page_referrer_policy_is_same_origin(tmp_path):
 def test_client_setup_merges_existing_config(tmp_path):
     import json
     from myclub_mcp.local import install_antigravity, install_opencode
-    agy_cfg = tmp_path / 'mcp_config.json'
-    agy_cfg.write_text(json.dumps({'mcpServers': {'other': {'command': 'echo'}}}))
-    install_antigravity(tmp_path / 'state', port=8765, config_path=agy_cfg)
-    agy_data = json.loads(agy_cfg.read_text())
-    assert 'other' in agy_data['mcpServers']
-    assert agy_data['mcpServers']['myclub-local']['args'] == ['-m', 'myclub_mcp.stdio_bridge', '--state-dir', str(tmp_path / 'state')]
+    plugin_dir = tmp_path / 'plugins' / 'myclub'
+    install_antigravity(tmp_path / 'state', port=8765, plugin_dir=plugin_dir)
+    assert json.loads((plugin_dir / 'plugin.json').read_text())['name'] == 'myclub'
+    agy_data = json.loads((plugin_dir / 'mcp_config.json').read_text())
+    assert agy_data['mcpServers']['local']['args'] == ['-m', 'myclub_mcp.stdio_bridge', '--state-dir', str(tmp_path / 'state')]
 
     oc_cfg = tmp_path / 'opencode.json'
     oc_cfg.write_text(json.dumps({'mcp': {'servers': {'other': {'type': 'remote'}}}}))
-    install_opencode(port=8766, config_path=oc_cfg)
+    install_opencode(tmp_path / 'state', port=8766, config_path=oc_cfg)
     oc_data = json.loads(oc_cfg.read_text())
     assert 'other' in oc_data['mcp']['servers']
-    assert oc_data['mcp']['servers']['myclub-local']['url'] == 'http://127.0.0.1:8766/mcp'
+    assert oc_data['mcp']['servers']['myclub-local']['type'] == 'local'
+    assert '--url' in oc_data['mcp']['servers']['myclub-local']['command']
+
 
 
 

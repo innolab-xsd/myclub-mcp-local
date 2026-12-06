@@ -44,32 +44,46 @@ def _load_json(path: Path) -> dict:
     return json.loads(text) if text else {}
 
 
-def install_antigravity(state_dir: Path, port: int = 8765, config_path: Path | None = None) -> Path:
-    target = config_path or (Path.home() / '.gemini' / 'config' / 'mcp_config.json')
-    target.parent.mkdir(parents=True, exist_ok=True)
-    data = _load_json(target)
-    servers = data.setdefault('mcpServers', {})
+def install_antigravity(state_dir: Path, port: int = 8765, plugin_dir: Path | None = None, legacy_config_path: Path | None = None) -> Path:
+    target_dir = plugin_dir or (Path.home() / '.gemini' / 'config' / 'plugins' / 'myclub')
+    target_dir.mkdir(parents=True, exist_ok=True)
     args = ['-m', 'myclub_mcp.stdio_bridge']
     if port != 8765:
         args += ['--url', f'http://127.0.0.1:{port}/mcp']
     if state_dir != default_state_dir():
         args += ['--state-dir', str(state_dir)]
-    servers['myclub-local'] = {'command': sys.executable, 'args': args}
-    target.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
-    return target
+    (target_dir / 'plugin.json').write_text(
+        json.dumps({'name': 'myclub', 'description': 'PPJ myClub training attendance with in-chat confirmation cards.'}, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    mcp_cfg = target_dir / 'mcp_config.json'
+    mcp_cfg.write_text(
+        json.dumps({'mcpServers': {'local': {'command': sys.executable, 'args': args}}}, indent=2) + '\n',
+        encoding='utf-8',
+    )
+    legacy = legacy_config_path if legacy_config_path is not None else (Path.home() / '.gemini' / 'config' / 'mcp_config.json')
+    if plugin_dir is None and legacy.exists():
+        legacy_data = _load_json(legacy)
+        if isinstance(legacy_data.get('mcpServers'), dict) and 'myclub-local' in legacy_data['mcpServers']:
+            legacy_data['mcpServers'].pop('myclub-local', None)
+            legacy.write_text(json.dumps(legacy_data, indent=2) + '\n', encoding='utf-8')
+    return target_dir
 
 
-def install_opencode(port: int = 8765, config_path: Path | None = None) -> Path:
+def install_opencode(state_dir: Path | None = None, port: int = 8765, config_path: Path | None = None) -> Path:
     target = config_path or (Path.home() / '.config' / 'opencode' / 'opencode.json')
     target.parent.mkdir(parents=True, exist_ok=True)
     data = _load_json(target)
     mcp = data.setdefault('mcp', {})
     servers = mcp.setdefault('servers', {})
+    cmd = [sys.executable, '-m', 'myclub_mcp.stdio_bridge']
+    if port != 8765:
+        cmd += ['--url', f'http://127.0.0.1:{port}/mcp']
+    if state_dir is not None and state_dir != default_state_dir():
+        cmd += ['--state-dir', str(state_dir)]
     servers['myclub-local'] = {
-        'type': 'remote',
-        'url': f'http://127.0.0.1:{port}/mcp',
-        'oauth': False,
-        'headers': {'Authorization': 'Bearer {env:MYCLUB_MCP_TOKEN}'},
+        'type': 'local',
+        'command': cmd,
     }
     target.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
     return target
@@ -91,10 +105,10 @@ def main(argv=None):
     state=args.state_dir.expanduser().resolve()
     if args.setup_antigravity:
         path=install_antigravity(state,args.port)
-        print(f'Configured Antigravity MCP in {path}',flush=True)
+        print(f'Installed Antigravity plugin in {path}',flush=True)
         return 0
     if args.setup_opencode:
-        path=install_opencode(args.port)
+        path=install_opencode(state,args.port)
         print(f'Configured OpenCode MCP in {path}',flush=True)
         return 0
     creds=load_secrets(state)
