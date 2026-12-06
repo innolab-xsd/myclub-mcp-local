@@ -59,3 +59,20 @@ def test_member_rows_accepts_single_link():
 def test_member_rows_rejects_duplicate_names():
     with pytest.raises(DomainError):
         parse_member_rows([{'name': 'Aaron Du', 'href': '/?id=1'}, {'name': 'Aaron Du', 'href': '/?id=2'}])
+
+
+def test_parse_event_detail_panes():
+    from myclub_mcp.adapters import parse_event_detail_panes
+    panes = [
+        {'id': 'info-tab-11503967', 'text': 'Harjoitus\nIntersport Areena TN Hyväntoivonkatu 1, 00220 HELSINKI Näytä web-linkki\n19.12.2026 10:30 - 12:15\nWarm up starts 10.30am.'},
+        {'id': 'indications-tab-11503967', 'text': 'Osallistuu (13)...Ei osallistu (29)...'},
+        {'id': 'extra_info-tab-11503967', 'text': 'Poissaolon syy\nSick\nMuokkaa'},
+    ]
+    details = parse_event_detail_panes('11503967', panes)
+    assert details['category'] == 'Harjoitus'
+    assert details['venue_address'] == 'Intersport Areena TN Hyväntoivonkatu 1, 00220 HELSINKI'
+    assert details['description'] == 'Warm up starts 10.30am.'
+    assert details['going_count'] == 13
+    assert details['not_going_count'] == 29
+    assert details['comment'] == 'Sick'
+

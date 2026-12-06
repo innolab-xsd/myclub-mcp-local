@@ -126,6 +126,46 @@ def parse_member_rows(rows: list[dict]) -> list[Member]:
     return members
 
 
+def parse_event_detail_panes(event_id: str, panes: list[dict]) -> dict:
+    info_text = next((p.get('text') or '' for p in panes if (p.get('id') or '').startswith('info-tab-')), '')
+    ind_text = next((p.get('text') or '' for p in panes if (p.get('id') or '').startswith('indications-tab-')), '')
+    extra_text = next((p.get('text') or '' for p in panes if (p.get('id') or '').startswith('extra_info-tab-')), '')
+
+    info_lines = [re.sub(r'\s+', ' ', line).strip() for line in info_text.splitlines() if line.strip()]
+    category = info_lines[0] if info_lines else None
+    venue_address = re.sub(r'\s*Näytä web-linkki\s*$', '', info_lines[1]).strip() if len(info_lines) > 1 else None
+    desc_lines = [
+        line for line in info_lines[2:]
+        if not re.match(r'^\d{1,2}\.\d{1,2}\.\d{4}\s+\d{1,2}:\d{2}', line)
+    ]
+    description = '\n'.join(desc_lines) if desc_lines else None
+
+    going_m = re.search(r'Osallistuu\s*\((\d+)\)', ind_text)
+    not_going_m = re.search(r'Ei osallistu\s*\((\d+)\)', ind_text)
+    going_count = int(going_m.group(1)) if going_m else None
+    not_going_count = int(not_going_m.group(1)) if not_going_m else None
+
+    extra_lines = [re.sub(r'\s+', ' ', line).strip() for line in extra_text.splitlines() if line.strip()]
+    comment = None
+    if 'Poissaolon syy' in extra_lines:
+        idx = extra_lines.index('Poissaolon syy')
+        for candidate in extra_lines[idx + 1:]:
+            if candidate in ('Muokkaa', '-', ''):
+                continue
+            comment = candidate
+            break
+
+    return {
+        'id': event_id,
+        'category': category,
+        'venue_address': venue_address,
+        'description': description,
+        'going_count': going_count,
+        'not_going_count': not_going_count,
+        'comment': comment,
+    }
+
+
 class DemoAdapter:
     listing_complete = True
     """Synthetic per-user data. Never contacts myClub; deliberately explicit in UI."""
@@ -148,6 +188,13 @@ class DemoAdapter:
     async def events(self,user,member,start,end):
         event=await self.event(user,member,'demo-training')
         return [event] if start<=date.fromisoformat(event.starts_at[:10])<=end else []
+
+    async def event_details(self,user,member,event):
+        ev=await self.event(user,member,event)
+        return {'id':ev.id,'member_id':ev.member_id,'name':ev.name,'starts_at':ev.starts_at,'ends_at':ev.ends_at,
+                'location':ev.location,'attendance':ev.attendance,'registration_open':ev.registration_open,'deadline':ev.deadline,
+                'category':'DEMO','venue_address':'DEMO field','description':'Synthetic demo training.',
+                'going_count':10,'not_going_count':2,'comment':None}
 
     async def submit(self,user,member,event,target,expected=None):
         old=await self.event(user,member,event)
@@ -418,6 +465,23 @@ class PlaywrightAdapter:
         if len(matches)!=1:
             raise AppError('CONNECTION_CHANGED','Training not found in the next 31 days for this member.',next='List events again and use the new event id.')
         return matches[0]
+
+    async def event_details(self,user,member,event):
+        if not re.fullmatch(r"[0-9]+",event) or not re.fullmatch(r"[0-9]+",member):
+            raise DomainError("Invalid PPJ member or event ID.")
+        context,page=await self._open(user)
+        try:
+            await self._select(page,member)
+            await page.goto(f'https://ppj.myclub.fi/flow/events/{event}',wait_until='domcontentloaded')
+            await self._signed_in(page)
+            panes=await page.evaluate('''() => [...document.querySelectorAll('.tab-pane')].map(p => ({id: p.id, text: (p.innerText || p.textContent || '').trim()}))''')
+            if not panes:
+                raise AppError('PAGE_UNSUPPORTED','Could not load event details from myClub.',next='List events again or open myClub directly.')
+            parsed=parse_event_detail_panes(event,panes)
+            parsed['member_id']=member
+            await self._refresh_state(user,context)
+            return parsed
+        finally: await context.close()
 
     async def submit(self,user,member,event,target,expected=None):
         if not re.fullmatch(r"[0-9]+", event) or target not in ("yes", "no"):

@@ -95,6 +95,12 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         """List PPJ training events for one member and an inclusive YYYY-MM-DD range, at most 31 days. Times include Europe/Helsinki offsets. Non-training activities are excluded. If complete=false, explicitly warn the user that results are partial."""
         return await service.events(actor(),member_id,start_date,end_date)
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @tool_errors
+    async def get_event_details(member_id: str,event_id: str) -> dict:
+        """Fetch expanded details for one PPJ training event: category, full venue street address, coach/organizer description, going/not-going counts, and your saved comment."""
+        return await service.event_details(actor(),member_id,event_id)
+
     CONFIRM_APP_URI='ui://myclub/confirm-attendance.html'
     CONFIRM_APP_HTML=(Path(__file__).resolve().parent/'static'/'confirm.html').read_text(encoding='utf-8')
 

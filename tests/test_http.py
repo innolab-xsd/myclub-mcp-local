@@ -101,6 +101,9 @@ async def test_official_sdk_roundtrip(tmp_path):
                     store.save_state(user,{'demo':True})
                     result=await session.call_tool('list_members',{})
                     assert not result.isError
+                    details=await session.call_tool('get_event_details',{'member_id':'demo-member','event_id':'demo-training'})
+                    assert not details.isError
+                    assert __import__('json').loads(details.content[0].text)['venue_address']=='DEMO field'
                     op=await session.call_tool('prepare_attendance_change',{'member_id':'demo-member','event_id':'demo-training','target':'yes','request_key':'sdk'})
                     assert not op.isError
                     prepared=__import__('json').loads(op.content[0].text)

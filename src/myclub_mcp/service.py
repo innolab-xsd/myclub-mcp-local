@@ -51,6 +51,12 @@ class Service:
             return {'events': events, 'complete': complete, 'warnings': warnings,
                     'notice': None if complete else 'Partial/experimental listing: the full schedule could not be verified. Do not describe this as complete.'}
 
+    async def event_details(self, p: Principal, member: str, event_id: str):
+        self.authorize(p, 'myclub:read')
+        async with self.lock(p.user_id):
+            self.authorize(p, 'myclub:read')
+            return await self.adapter.event_details(p.user_id, member, event_id)
+
     def operation(self, p: Principal, operation_id: str, *, owner_only: bool = False):
         row = self.store.db.execute("SELECT * FROM operations WHERE id=? AND user=?", (operation_id, p.user_id)).fetchone()
         if not row or (not owner_only and row['client'] != p.client_id):
