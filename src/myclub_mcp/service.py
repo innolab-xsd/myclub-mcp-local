@@ -136,28 +136,35 @@ class Service:
         if event.member_id != member or event.id != eid:
             raise DomainError("myClub returned a different member or event. No change made.")
 
-    async def confirm(self, p: Principal, oid: str, *, target: str | None = None):
+    async def confirm(self, p: Principal, oid: str, *, target: str | None = None, comment: str | None = None):
         p.require('myclub:write')
         if target is not None and target not in ('yes', 'no'):
             raise DomainError("Target must be yes/no.")
+        clean_comment = comment.strip()[:500] if isinstance(comment, str) and comment.strip() else None
         if target is not None:
             row = self.operation(p, oid, owner_only=True)
-            if row['status'] == 'succeeded' and row['target'] != target:
-                new_op = await self.prepare(p, row['member'], row['event'], target, f"{row['request_key']}:{target}"[:128])
-                if new_op['status'] != 'pending':
-                    return new_op
+            if row['status'] == 'succeeded' and (row['target'] != target or (target == 'no' and clean_comment)):
+                suffix = f"{target}:{secrets.token_hex(4)}" if row['target'] == target else target
+                new_op = await self.prepare(p, row['member'], row['event'], target, f"{row['request_key']}:{suffix}"[:128])
                 oid = new_op['operation_id']
+                if new_op['status'] != 'pending':
+                    if not (target == 'no' and clean_comment):
+                        return new_op
+                    self.store.db.execute("UPDATE operations SET status='pending', detail='Updating absence reason.' WHERE id=?", (oid,))
         async with self.lock(p.user_id):
             self.authorize(p, 'myclub:write')
             row = self.operation(p,oid,owner_only=True)
             if row['status'] not in ('pending', 'queued'):
                 return self.result(row)
-            if target is not None and row['target'] != target:
-                preview = json.loads(row['preview'])
-                preview['target'] = target
-                self.store.db.execute("UPDATE operations SET target=?, preview=? WHERE id=?", (target, json.dumps(preview), oid))
+            preview = json.loads(row['preview'])
+            if (target is not None and row['target'] != target) or clean_comment is not None:
+                new_target = target or row['target']
+                preview['target'] = new_target
+                if clean_comment is not None:
+                    preview['comment'] = clean_comment
+                self.store.db.execute("UPDATE operations SET target=?, preview=? WHERE id=?", (new_target, json.dumps(preview), oid))
                 row = self.operation(p, oid, owner_only=True)
-                if preview.get('attendance') == target:
+                if preview.get('attendance') == new_target and not (new_target == 'no' and clean_comment):
                     return self._finish(oid, 'succeeded', 'Already in the requested state; no change made.')
             if not self.store.allowed(row['user'],row['client']):
                 return self._finish(oid,'failed','The requesting client was revoked.')
@@ -187,7 +194,9 @@ class Service:
             if not changed:
                 return self.result(self.operation(p,oid,owner_only=True))
             try:
-                await self.adapter.submit(p.user_id,row['member'],row['event'],row['target'],current)
+                saved_comment = json.loads(row['preview']).get('comment')
+                kwargs = {'comment': saved_comment} if saved_comment else {}
+                await self.adapter.submit(p.user_id,row['member'],row['event'],row['target'],current,**kwargs)
                 observed = await self.adapter.verify(p.user_id,row['member'],row['event'])
                 self._identity(observed,row['member'],row['event'])
                 stable_fields = ('name', 'starts_at', 'ends_at', 'location', 'deadline')
@@ -225,18 +234,26 @@ class Service:
             res['observed'] = asdict(event)
             return res
 
-    async def enqueue_confirm(self, p: Principal, oid: str, *, target: str | None = None):
+    async def enqueue_confirm(self, p: Principal, oid: str, *, target: str | None = None, comment: str | None = None):
         """Mark an operation queued and process it on the user's background worker."""
         p.require('myclub:write')
         self.authorize(p, 'myclub:write')
         if target is not None and target not in ('yes', 'no'):
             raise DomainError("Target must be yes/no.")
+        clean_comment = comment.strip()[:500] if isinstance(comment, str) and comment.strip() else None
         row = self.operation(p, oid, owner_only=True)
-        if row['status'] == 'succeeded' and target is not None and row['target'] != target:
-            new_op = await self.prepare(p, row['member'], row['event'], target, f"{row['request_key']}:{target}"[:128])
-            if new_op['status'] != 'pending':
-                return new_op
+        if row['status'] == 'succeeded' and (
+            (target is not None and row['target'] != target)
+            or ((target or row['target']) == 'no' and clean_comment)
+        ):
+            new_target = target or row['target']
+            suffix = f"{new_target}:{secrets.token_hex(4)}" if row['target'] == new_target else new_target
+            new_op = await self.prepare(p, row['member'], row['event'], new_target, f"{row['request_key']}:{suffix}"[:128])
             oid = new_op['operation_id']
+            if new_op['status'] != 'pending':
+                if not (new_target == 'no' and clean_comment):
+                    return new_op
+                self.store.db.execute("UPDATE operations SET status='pending', detail='Updating absence reason.' WHERE id=?", (oid,))
             row = self.operation(p, oid, owner_only=True)
         if row['status'] != 'pending':
             return self.result(row)
@@ -244,11 +261,14 @@ class Service:
             raise AppError('UNKNOWN_RESULT', 'An earlier operation has an unknown result.', next='Call reconcile_operation before confirming another change.')
         if self.clock() >= row['expires']:
             return self._finish(oid, 'failed', 'Confirmation expired. Request a fresh preview.')
-        if target is not None and row['target'] != target:
+        if (target is not None and row['target'] != target) or clean_comment is not None:
+            new_target = target or row['target']
             preview = json.loads(row['preview'])
-            preview['target'] = target
-            self.store.db.execute("UPDATE operations SET target=?, preview=? WHERE id=?", (target, json.dumps(preview), oid))
-            if preview.get('attendance') == target:
+            preview['target'] = new_target
+            if clean_comment is not None:
+                preview['comment'] = clean_comment
+            self.store.db.execute("UPDATE operations SET target=?, preview=? WHERE id=?", (new_target, json.dumps(preview), oid))
+            if preview.get('attendance') == new_target and not (new_target == 'no' and clean_comment):
                 return self._finish(oid, 'succeeded', 'Already in the requested state; no change made.')
         self.store.db.execute("UPDATE operations SET status='queued', detail='Queued for myClub update…' WHERE id=? AND status='pending'", (oid,))
         queue = self.queues.setdefault(p.user_id, asyncio.Queue())

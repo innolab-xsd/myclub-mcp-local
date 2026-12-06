@@ -194,4 +194,33 @@ async def test_enqueue_confirm_processes_sequentially_in_background(rig):
     await service.close()
 
 
+async def test_confirm_and_enqueue_pass_absence_comment(rig):
+    service, adapter, p = rig
+    with_runtime(service, live_writes=True)
+    prep = await service.prepare(p, 'demo-member', 'demo-training', 'yes', 'reason-1')
+    queued = await service.enqueue_confirm(p, prep['operation_id'], target='no', comment='Family trip')
+    assert queued['status'] == 'queued'
+    for _ in range(50):
+        res = service.result(service.operation(p, prep['operation_id']))
+        if res['status'] == 'succeeded':
+            break
+        await asyncio.sleep(0.01)
+    assert res['status'] == 'succeeded'
+    assert res['preview']['comment'] == 'Family trip'
+    assert adapter.last_comment == 'Family trip'
+
+    # Updating the reason on an already-confirmed 'no' operation also works.
+    queued2 = await service.enqueue_confirm(p, prep['operation_id'], target='no', comment='Sick')
+    assert queued2['status'] == 'queued'
+    for _ in range(50):
+        res2 = service.result(service.operation(p, queued2['operation_id']))
+        if res2['status'] == 'succeeded':
+            break
+        await asyncio.sleep(0.01)
+    assert res2['status'] == 'succeeded'
+    assert adapter.last_comment == 'Sick'
+    await service.close()
+
+
+
 

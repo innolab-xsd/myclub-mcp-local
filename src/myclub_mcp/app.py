@@ -116,9 +116,9 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=True,idempotentHint=True),meta={'ui':{'visibility':['app']}})
     @tool_errors
-    async def confirm_attendance_from_app(operation_id: str,target: str | None=None) -> dict:
-        """App-only: queue a prepared attendance change (yes or no) from the inline confirmation card."""
-        return await service.enqueue_confirm(actor(),operation_id,target=target)
+    async def confirm_attendance_from_app(operation_id: str,target: str | None=None,comment: str | None=None) -> dict:
+        """App-only: queue a prepared attendance change (yes or no, with optional absence reason) from the inline confirmation card."""
+        return await service.enqueue_confirm(actor(),operation_id,target=target,comment=comment)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True),meta={'ui':{'visibility':['app']}})
     @tool_errors

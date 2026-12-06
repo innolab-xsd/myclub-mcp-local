@@ -196,9 +196,10 @@ class DemoAdapter:
                 'category':'DEMO','venue_address':'DEMO field','description':'Synthetic demo training.',
                 'going_count':10,'not_going_count':2,'comment':None}
 
-    async def submit(self,user,member,event,target,expected=None):
+    async def submit(self,user,member,event,target,expected=None,*,comment: str | None=None):
         old=await self.event(user,member,event)
         self.submissions+=1
+        self.last_comment=comment
         self.data[user]=replace(old,attendance=target)
 
     async def verify(self,user,member,event):
@@ -483,7 +484,7 @@ class PlaywrightAdapter:
             return parsed
         finally: await context.close()
 
-    async def submit(self,user,member,event,target,expected=None):
+    async def submit(self,user,member,event,target,expected=None,*,comment: str | None=None):
         if not re.fullmatch(r"[0-9]+", event) or target not in ("yes", "no"):
             raise DomainError("Invalid PPJ event or target.")
         writes = self.runtime_config.live_writes if self.runtime_config is not None else self.live_writes
@@ -516,6 +517,10 @@ class PlaywrightAdapter:
             except Exception:
                 modal_form = None
             if modal_form is not None:
+                if comment:
+                    textarea = modal_form.locator('textarea[name="participation[comment]"]')
+                    if await textarea.count() == 1:
+                        await textarea.fill(comment)
                 save_btn = modal_form.locator('.modal-footer button, .modal-footer input[type="submit"]').filter(has_text=re.compile(r'Tallenna|Save'))
                 if await save_btn.count() == 0:
                     save_btn = modal_form.locator('.modal-footer [type="submit"]')
