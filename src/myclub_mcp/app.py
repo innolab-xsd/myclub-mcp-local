@@ -40,6 +40,12 @@ def page(title: str,body: str,nonce: str | None=None,*,status_code: int=200):
     'Content-Security-Policy':f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",'X-Content-Type-Options':'nosniff'})
 
 
+def _package_stamp() -> str:
+    root = Path(__file__).resolve().parent
+    files = [root / 'app.py', root / 'service.py', root / 'adapters.py', root / 'static' / 'confirm.html']
+    return ':'.join(str(int(f.stat().st_mtime)) for f in files if f.exists())
+
+
 def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_factory=None):
     s=settings or Settings.from_env()
     s.validate()
@@ -411,21 +417,25 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
     @asynccontextmanager
     async def lifespan(app):
         # Exactly one worker per database/browser service. See deployment notes.
-        import fcntl
+        import fcntl, os
         lease=open(str(s.db_path)+'.lock','a')
+        pid_path=s.db_path.parent/'server.pid'
         try: fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             lease.close(); raise RuntimeError('Only one application worker may use this database.')
         try:
+            pid_path.write_text(str(os.getpid()))
             store.db.execute("UPDATE operations SET status='unknown',detail='Service restarted during execution; read-only reconciliation required.' WHERE status='executing'")
             store.db.execute("UPDATE operations SET status='failed',detail='Service restarted before execution; nothing submitted.' WHERE status='queued'")
             async with mcp.session_manager.run(): yield
         finally:
+            pid_path.unlink(missing_ok=True)
             await service.close(); await adapter.close(); store.close(); lease.close()
 
+    app_stamp=_package_stamp()
     from mcp.server.auth.routes import create_protected_resource_routes
     metadata_routes=[] if s.mode=='local' else create_protected_resource_routes(AnyHttpUrl(s.resource),[AnyHttpUrl(issuer)],scopes_supported=['myclub:read','myclub:write'],resource_name='PPJ myClub')
-    routes=metadata_routes+[Route('/local/bootstrap',local_bootstrap,methods=['GET','POST']),Route('/',home),Route('/health',lambda r:JSONResponse({'ok':True,'mode':s.mode})),Route('/auth/login',login),Route('/auth/callback',callback),Route('/auth/logout',logout,methods=['POST']),Route('/account',account),Route('/account/connect',connect,methods=['POST']),Route('/account/disconnect',disconnect,methods=['POST']),Route('/account/restore',restore,methods=['POST']),Route('/account/writes',writes,methods=['POST']),Route('/account/confirm',confirm_pending,methods=['POST']),Route('/account/setup/{client}',setup_client,methods=['POST']),Route('/operations/{oid}',operation),Route('/operations/{oid}/confirm',confirm,methods=['POST']),Route('/connection/browser',remote_browser),Route('/connection/screenshot',remote_screenshot),Route('/connection/input',remote_input,methods=['POST']),Route('/connection/finish',finish_login,methods=['POST']),Route('/connection/cancel',cancel_login,methods=['POST']),Mount('/',app=mcp_app)]
+    routes=metadata_routes+[Route('/local/bootstrap',local_bootstrap,methods=['GET','POST']),Route('/',home),Route('/health',lambda r:JSONResponse({'ok':True,'mode':s.mode,'stamp':app_stamp})),Route('/auth/login',login),Route('/auth/callback',callback),Route('/auth/logout',logout,methods=['POST']),Route('/account',account),Route('/account/connect',connect,methods=['POST']),Route('/account/disconnect',disconnect,methods=['POST']),Route('/account/restore',restore,methods=['POST']),Route('/account/writes',writes,methods=['POST']),Route('/account/confirm',confirm_pending,methods=['POST']),Route('/account/setup/{client}',setup_client,methods=['POST']),Route('/operations/{oid}',operation),Route('/operations/{oid}/confirm',confirm,methods=['POST']),Route('/connection/browser',remote_browser),Route('/connection/screenshot',remote_screenshot),Route('/connection/input',remote_input,methods=['POST']),Route('/connection/finish',finish_login,methods=['POST']),Route('/connection/cancel',cancel_login,methods=['POST']),Mount('/',app=mcp_app)]
     app=Starlette(routes=routes,lifespan=lifespan,exception_handlers={DomainError:error})
     app.add_middleware(SessionMiddleware,secret_key=s.session_secret,session_cookie='myclub_portal',https_only=s.mode=='live',same_site='lax',max_age=SESSION_TTL)
     if s.mode=='local': app.add_middleware(LocalBoundary,origin=s.public_url)

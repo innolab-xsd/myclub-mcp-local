@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -20,19 +22,41 @@ from mcp.server.stdio import stdio_server
 from .local import default_state_dir
 
 
+def _package_stamp() -> str:
+    root = Path(__file__).resolve().parent
+    files = [root / 'app.py', root / 'service.py', root / 'adapters.py', root / 'static' / 'confirm.html']
+    return ':'.join(str(int(f.stat().st_mtime)) for f in files if f.exists())
+
+
 def ensure_server(url: str, state_dir: Path, *, enable_writes: bool = True, timeout: float = 15.0) -> None:
     """Start the single-worker local HTTP server in the background if it is not already listening."""
+    state_dir = state_dir.expanduser().resolve()
     base = url.rstrip('/')
     if base.endswith('/mcp'):
         base = base[:-4]
     health_url = f'{base}/health'
+    current_stamp = _package_stamp()
     try:
-        if httpx.get(health_url, timeout=1.0).status_code == 200:
-            return
+        resp = httpx.get(health_url, timeout=1.0)
+        if resp.status_code == 200:
+            if resp.json().get('stamp') == current_stamp:
+                return
+            pid_file = state_dir / 'server.pid'
+            if pid_file.exists():
+                try:
+                    os.kill(int(pid_file.read_text().strip()), signal.SIGTERM)
+                except OSError:
+                    pass
+                stop_deadline = time.monotonic() + 4.0
+                while time.monotonic() < stop_deadline:
+                    try:
+                        httpx.get(health_url, timeout=0.5)
+                        time.sleep(0.2)
+                    except Exception:
+                        break
     except Exception:
         pass
 
-    state_dir = state_dir.expanduser().resolve()
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     port = urlsplit(url).port or 8765
     cmd = [sys.executable, '-m', 'myclub_mcp.local', '--port', str(port), '--state-dir', str(state_dir), '--no-open']
