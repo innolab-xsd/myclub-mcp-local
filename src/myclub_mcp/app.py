@@ -41,9 +41,14 @@ def page(title: str,body: str,nonce: str | None=None,*,status_code: int=200):
 
 
 def _package_stamp() -> str:
+    import hashlib
     root = Path(__file__).resolve().parent
-    files = [root / 'app.py', root / 'service.py', root / 'adapters.py', root / 'static' / 'confirm.html']
-    return ':'.join(str(int(f.stat().st_mtime)) for f in files if f.exists())
+    h = hashlib.sha256()
+    for rel in ('app.py', 'service.py', 'adapters.py', 'auth.py', 'errors.py', 'runtime.py', 'sessions.py', 'local.py', 'static/confirm.html'):
+        f = root / rel
+        if f.exists():
+            h.update(f.read_bytes())
+    return h.hexdigest()[:16]
 
 
 def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_factory=None):

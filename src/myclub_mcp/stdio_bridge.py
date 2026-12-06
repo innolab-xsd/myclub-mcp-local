@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -24,11 +26,35 @@ from .local import default_state_dir
 
 def _package_stamp() -> str:
     root = Path(__file__).resolve().parent
-    files = [root / 'app.py', root / 'service.py', root / 'adapters.py', root / 'static' / 'confirm.html']
-    return ':'.join(str(int(f.stat().st_mtime)) for f in files if f.exists())
+    h = hashlib.sha256()
+    for rel in ('app.py', 'service.py', 'adapters.py', 'auth.py', 'errors.py', 'runtime.py', 'sessions.py', 'local.py', 'static/confirm.html'):
+        f = root / rel
+        if f.exists():
+            h.update(f.read_bytes())
+    return h.hexdigest()[:16]
 
 
-def ensure_server(url: str, state_dir: Path, *, enable_writes: bool = True, timeout: float = 15.0) -> None:
+def _has_inflight_operations(state_dir: Path) -> bool:
+    db_path = state_dir / 'myclub.sqlite'
+    if not db_path.exists():
+        return False
+    try:
+        conn = sqlite3.connect(db_path)
+        row = conn.execute("SELECT 1 FROM operations WHERE status IN ('executing','queued') LIMIT 1").fetchone()
+        conn.close()
+        return row is not None
+    except Exception:
+        return True
+
+
+def ensure_server(
+    url: str,
+    state_dir: Path,
+    *,
+    enable_writes: bool = True,
+    auto_restart: bool = True,
+    timeout: float = 15.0,
+) -> None:
     """Start the single-worker local HTTP server in the background if it is not already listening."""
     state_dir = state_dir.expanduser().resolve()
     base = url.rstrip('/')
@@ -39,21 +65,26 @@ def ensure_server(url: str, state_dir: Path, *, enable_writes: bool = True, time
     try:
         resp = httpx.get(health_url, timeout=1.0)
         if resp.status_code == 200:
-            if resp.json().get('stamp') == current_stamp:
-                return
+            remote_stamp = resp.json().get('stamp')
             pid_file = state_dir / 'server.pid'
-            if pid_file.exists():
+            if (
+                not auto_restart
+                or remote_stamp == current_stamp
+                or not pid_file.exists()
+                or _has_inflight_operations(state_dir)
+            ):
+                return
+            try:
+                os.kill(int(pid_file.read_text().strip()), signal.SIGTERM)
+            except OSError:
+                return
+            stop_deadline = time.monotonic() + 4.0
+            while time.monotonic() < stop_deadline:
                 try:
-                    os.kill(int(pid_file.read_text().strip()), signal.SIGTERM)
-                except OSError:
-                    pass
-                stop_deadline = time.monotonic() + 4.0
-                while time.monotonic() < stop_deadline:
-                    try:
-                        httpx.get(health_url, timeout=0.5)
-                        time.sleep(0.2)
-                    except Exception:
-                        break
+                    httpx.get(health_url, timeout=0.5)
+                    time.sleep(0.2)
+                except Exception:
+                    break
     except Exception:
         pass
 
@@ -77,10 +108,10 @@ def ensure_server(url: str, state_dir: Path, *, enable_writes: bool = True, time
     raise RuntimeError(f'Timed out waiting for local myclub-mcp at {health_url}. Check {log_path}.')
 
 
-async def run_bridge(url: str, state_dir: Path, *, autostart: bool = True, enable_writes: bool = True) -> None:
+async def run_bridge(url: str, state_dir: Path, *, autostart: bool = True, auto_restart: bool = True, enable_writes: bool = True) -> None:
     resolved = state_dir.expanduser().resolve()
     if autostart:
-        await asyncio.to_thread(ensure_server, url, resolved, enable_writes=enable_writes)
+        await asyncio.to_thread(ensure_server, url, resolved, enable_writes=enable_writes, auto_restart=auto_restart)
     secrets_path = resolved / 'secrets.json'
     token = json.loads(secrets_path.read_text())['mcp_token']
     headers = {'Authorization': f'Bearer {token}'}
@@ -120,10 +151,12 @@ def main(argv=None) -> int:
     parser.add_argument('--url', default='http://127.0.0.1:8765/mcp')
     parser.add_argument('--state-dir', type=Path, default=default_state_dir())
     parser.add_argument('--no-autostart', action='store_true', help='Do not spawn the background local server if offline.')
+    parser.add_argument('--no-auto-restart', action='store_true', help='Do not restart a running server when its code stamp differs.')
     parser.add_argument('--read-only', action='store_true', help='If auto-starting, start without --enable-writes.')
     args = parser.parse_args(argv)
     try:
-        asyncio.run(run_bridge(args.url, args.state_dir, autostart=not args.no_autostart, enable_writes=not args.read_only))
+        auto_restart = not args.no_auto_restart and os.environ.get('MYCLUB_NO_AUTO_RESTART', '').lower() not in ('1', 'true')
+        asyncio.run(run_bridge(args.url, args.state_dir, autostart=not args.no_autostart, auto_restart=auto_restart, enable_writes=not args.read_only))
     except BaseException as exc:
         text = repr(exc)
         if 'ConnectError' in text or 'Connection refused' in text or 'Errno 61' in text:

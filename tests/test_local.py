@@ -243,6 +243,40 @@ def test_account_shows_client_setup_buttons_in_local_mode(tmp_path):
         assert '/account/setup/opencode' in html
 
 
+def test_ensure_server_guards_against_unnecessary_restart(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from myclub_mcp.stdio_bridge import _package_stamp, ensure_server
+    from myclub_mcp.store import Store
+
+    killed = []
+    monkeypatch.setattr('myclub_mcp.stdio_bridge.os.kill', lambda pid, sig: killed.append((pid, sig)))
+
+    def fake_get(stamp):
+        return lambda url, timeout=1.0: SimpleNamespace(status_code=200, json=lambda: {'ok': True, 'stamp': stamp})
+
+    # Matching stamp: never restarts.
+    (tmp_path / 'server.pid').write_text('99999')
+    monkeypatch.setattr('myclub_mcp.stdio_bridge.httpx.get', fake_get(_package_stamp()))
+    ensure_server('http://127.0.0.1:8765/mcp', tmp_path)
+    assert killed == []
+
+    # Stale stamp with auto_restart=False: never restarts.
+    monkeypatch.setattr('myclub_mcp.stdio_bridge.httpx.get', fake_get('old'))
+    ensure_server('http://127.0.0.1:8765/mcp', tmp_path, auto_restart=False)
+    assert killed == []
+
+    # Stale stamp while an operation is executing/queued: never restarts.
+    store = Store(tmp_path / 'myclub.sqlite', Fernet.generate_key().decode())
+    store.db.execute(
+        "INSERT INTO operations(id,user,client,request_key,member,event,target,preview,fingerprint,connection_version,created,expires,status,detail) "
+        "VALUES('o1','u','c','k','m','e','yes','{}','fp',1,0,999,'executing','')"
+    )
+    store.close()
+    ensure_server('http://127.0.0.1:8765/mcp', tmp_path)
+    assert killed == []
+
+
+
 
 
 
