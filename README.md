@@ -337,13 +337,20 @@ Portal sign-in survives a restart (server-side sessions). The one-time `/local/b
 2. Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**.
 3. Under **Connect an AI client** on `/account`, click **Install for Antigravity**, **Install for Claude Desktop**, **Install for Cursor**, or **Install for OpenCode**.
 
-### Path B — Command Line / Agent Plugins
+### Path B — Command Line (`pip` / `pipx`, no repo clone needed)
 
-1. Register `myclub-local` in your client (auto-starts the local server in the background when needed):
+1. Install the package (requires Python 3.12+):
    ```sh
-   .venv/bin/python -m myclub_mcp.local --setup-antigravity   # or --setup-claude / --setup-cursor / --setup-opencode
+   pipx install myclub-mcp   # or: pip install myclub-mcp / uv tool install myclub-mcp
    ```
-   Or use the plugin manifests under `plugins/` (`plugins/antigravity/`, `plugins/claude/`, `plugins/cursor/`, and `plugins/chatgpt/README.md` for hosted `APP_MODE=live`).
-2. On first use (or if your myClub session expired), open the local portal (`./scripts/start-local.sh --enable-writes`) and connect myClub once. After that, the client plugin/bridge auto-starts the server whenever needed.
+2. Register `myclub-local` in your client (one time — auto-starts the local server in the background when needed):
+   ```sh
+   myclub-mcp-local --setup-antigravity   # or --setup-claude / --setup-cursor / --setup-opencode
+   ```
+3. On first use (or if your myClub session expired), start the local portal once (automatically installs Playwright Chromium if missing) and connect myClub:
+   ```sh
+   myclub-mcp-local --enable-writes
+   ```
+   Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**. After that, the client plugin/bridge auto-starts the server whenever needed.
 
 

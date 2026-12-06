@@ -175,6 +175,11 @@ def main(argv=None):
     print('Local real-myClub validation; writes '+('ENABLED (browser confirmation required).' if args.enable_writes else 'DISABLED.'),flush=True)
     if args.auto_confirm: print('AUTO-CONFIRM ENABLED: MCP may change attendance without a second human click. Local dev only.',flush=True)
     print('State directory: '+str(state)+'; preserve secrets.json to keep saved sessions readable.',flush=True)
+    browser_marker=state/'.chromium-ready'
+    if not os.environ.get('CHROMIUM_EXECUTABLE_PATH') and not browser_marker.exists():
+        print('Checking Playwright Chromium browser...',flush=True)
+        subprocess.check_call([sys.executable,'-m','playwright','install','chromium'])
+        browser_marker.touch()
     from .app import main as run
     run()
 
