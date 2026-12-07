@@ -1,30 +1,49 @@
-# PPJ myClub remote MCP — development prototype
+# PPJ myClub MCP
 
-This repository implements a server-side tool service for PPJ training attendance.
-A chatbot supplies the LLM; this service requires no OpenAI API key and includes no
-WhatsApp integration. A human must open the authenticated confirmation page before
-any attendance change can execute.
+An MCP server for PPJ myClub training attendance, supporting **end-to-end local usage** (real `ppj.myclub.fi` via Playwright + encrypted SQLite) with **in-chat Yes/No confirmation cards** (MCP Apps for Antigravity, Claude, etc.) and **browser confirmation** (for TUI/CLI clients like OpenCode).
 
-**Status: a runnable, tested development prototype; not an accepted end-to-end MVP.**
-Synthetic demo is operational. OAuth resource protection, OIDC portal integration,
-mobile browser-login surface and an experimental PPJ Playwright adapter are included.
-Real OIDC consent/client interoperability, real browser session restoration, complete
-PPJ schedule extraction and production attendance changes remain release gates.
-`LIVE_WRITES_ENABLED=false` is the mandatory initial deployment setting.
+## Quick Start (Local — End-to-End, no repo clone needed)
+
+Requires Python 3.12+.
+
+1. **Install the package:**
+   ```sh
+   pipx install git+https://github.com/innolab-xsd/myclub-mcp-local.git
+   ```
+   *(Or `uv tool install git+https://github.com/innolab-xsd/myclub-mcp-local.git` / `pip install ...`)*
+
+2. **Register `myclub-local` in your AI client (one time):**
+   ```sh
+   mml agy        # Antigravity (auto-starting plugin + inline Yes/No cards)
+   mml claude     # Claude Desktop
+   mml cursor     # Cursor
+   mml opencode   # OpenCode
+   ```
+   *(Full command name: `myclub-mcp-local`.)*
+
+3. **Connect your myClub account (one time, or when your myClub session expires):**
+   ```sh
+   mml connect
+   ```
+   - Automatically installs Playwright Chromium on first run and opens the local portal in your browser.
+   - Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish — I have signed in**.
+   - You can also configure AI clients from the **Connect an AI client** buttons on `http://127.0.0.1:8765/account`.
+
+4. **Use it in chat:**
+   - Ask your agent: *"Check my myClub connection, list my members, and show upcoming trainings for the next 14 days."*
+   - Refresh MCP Servers in your client if needed. The client plugin/bridge auto-starts the background server whenever a chat needs it—no need to keep a terminal open.
+
+> **From a cloned repo:** You can also run `./scripts/start-local.sh --enable-writes` instead of `pipx`.
 
 ## Components
 
-- Official MCP Python SDK 1.30, Streamable HTTP at `/mcp`, stateless requests.
-- External OAuth authorization server; Authlib handles portal OIDC authorization-code
-  login with PKCE. PyJWT validates RS256 access tokens against the configured issuer,
-  JWKS, exact MCP resource audience, expiry and invited subject.
-- Starlette account portal and owner-authenticated, CSRF-protected confirmation pages.
-- Playwright Chromium: isolated context per task/user, fixed PPJ origin. Login uses a
-  short-lived remote screenshot/click/input page that can be opened on a phone.
-- SQLite: operation state, local per-client revocations, Fernet-encrypted browser state.
-  The encryption key must be provided independently of the database/backups.
+- Official MCP Python SDK 1.30, Streamable HTTP at `/mcp` (plus `myclub-mcp-bridge` / `stdio_bridge` auto-starting stdio bridge for local clients).
+- MCP Apps (`ui://myclub/confirm-attendance.html`) inline Yes/No confirmation card with optional absence reason (*Poissaolon syy*), un-toggling `Yes` back to `unanswered`, background queue + live status polling, and state sync across chat switches.
+- External OAuth authorization server (`APP_MODE=live`); Authlib handles portal OIDC authorization-code login with PKCE.
+- Playwright Chromium: isolated context per task/user, fixed `ppj.myclub.fi` origin.
+- SQLite: operation state, server-side portal sessions (30-day sliding TTL in local mode), per-client revocations, and Fernet-encrypted browser state.
 
-## Run synthetic demo locally
+## Run synthetic demo locally (testing only, no real myClub)
 
 Requires Python 3.12+ (Node is only needed for one synthetic JS test).
 
@@ -112,7 +131,8 @@ create a session on this server.
 | `get_connection_status` | read | Reports saved state presence, not proof of validity |
 | `list_members` | read | Available PPJ members |
 | `list_events` | read | Events plus `complete` and warning; at most 31 inclusive days |
-| `prepare_attendance_change` | write | Saves a bounded preview and human confirmation URL |
+| `get_event_details` | read | Expanded event details: category, venue address, description, counts, saved comment |
+| `prepare_attendance_change` | write | Saves a bounded preview, renders inline Yes/No card (MCP Apps), and returns `confirmation_url` |
 | `get_operation_status` | read | Read result belonging to requesting user and client |
 | `reconcile_operation` | read | Re-read an unknown result without submitting |
 | `disconnect_myclub` | read | Erase this user's saved myClub session |
@@ -300,9 +320,7 @@ All live acceptance gaps above still apply, including incomplete schedule extrac
    blocking remain unchanged. Only test an activity you actually intend to change.
    Do not enable writes merely to make a failing read-only query disappear.
 
-The portal session expires after one hour. If you sign out or lose the session,
-restart the local server to obtain a new one-time portal link; the launcher retains
-all keys and saved myClub state. Reconnect myClub only when its own session expires.
+The portal session lasts 30 days (sliding) in local mode and survives server restarts. If you sign out or lose the session, restart the local server (`mml connect`) to obtain a new one-time portal link; the launcher retains all keys and saved myClub state. Reconnect myClub only when its own session expires.
 An explicitly chosen `--port` changes the local URL; update the OpenCode example URL
 accordingly. Default is `http://127.0.0.1:8765`; use exactly that host rather than
 `localhost`.
@@ -322,35 +340,6 @@ Run `python -m myclub_mcp.local --enable-writes --auto-confirm`. This exposes `c
 
 Errors return a JSON `code` and `next`. `UNKNOWN_RESULT` means call `reconcile_operation`; `WRITES_DISABLED` means enable writes in `/account`; an expired preview must be prepared again with the same `request_key`.
 
-## Restarting
-
-Portal sign-in survives a restart (server-side sessions). The one-time `/local/bootstrap` link is only needed for a new browser, not after a restart.
-
-## Quick onboarding (local)
-
-### Path A — Browser `/account` setup (no manual config editing)
-
-1. Start/open the local portal once:
-   ```sh
-   ./scripts/start-local.sh --enable-writes
-   ```
-2. Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**.
-3. Under **Connect an AI client** on `/account`, click **Install for Antigravity**, **Install for Claude Desktop**, **Install for Cursor**, or **Install for OpenCode**.
-
-### Path B — Command Line (`pip` / `pipx`, no repo clone needed)
-
-1. Install the package (requires Python 3.12+):
-   ```sh
-   pipx install myclub-mcp   # or: pip install myclub-mcp / uv tool install myclub-mcp
-   ```
-2. Register `myclub-local` in your client (one time — auto-starts the local server in the background when needed):
-   ```sh
-   mml agy   # or: claude / cursor / opencode (full command: myclub-mcp-local)
-   ```
-3. On first use (or if your myClub session expired), start the local portal once (automatically installs Playwright Chromium if missing) and connect myClub:
-   ```sh
-   mml connect
-   ```
-   Click **Open local portal** -> **Connect myClub** -> sign in to PPJ -> **Finish**. After that, the client plugin/bridge auto-starts the server whenever needed.
+Portal sign-in survives a restart (server-side sessions). The one-time `/local/bootstrap` link is only needed for a new browser, not after a restart. Use `./scripts/restart-local.sh` if you need to stop a manually started background server.
 
 
