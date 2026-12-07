@@ -428,11 +428,17 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
     @asynccontextmanager
     async def lifespan(app):
         # Exactly one worker per database/browser service. See deployment notes.
-        import fcntl, os
+        import os, sys
         lease=open(str(s.db_path)+'.lock','a')
         pid_path=s.db_path.parent/'server.pid'
-        try: fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:
+        try:
+            if sys.platform=='win32':
+                import msvcrt
+                msvcrt.locking(lease.fileno(),msvcrt.LK_NBLCK,1)
+            else:
+                import fcntl
+                fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError:
             lease.close(); raise RuntimeError('Only one application worker may use this database.')
         try:
             pid_path.write_text(str(os.getpid()))
