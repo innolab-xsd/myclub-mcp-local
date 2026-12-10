@@ -35,8 +35,49 @@ from .local_security import Bootstrap, LocalBoundary
 def page(title: str,body: str,nonce: str | None=None,*,status_code: int=200):
     nonce=nonce or secrets.token_urlsafe(16)
     return HTMLResponse(f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)}</title>
-    <style nonce="{nonce}">body{{font:17px system-ui;max-width:760px;margin:24px auto;padding:0 16px;color:#142b38}}button,input{{font:inherit;padding:12px;margin:5px 0}}button{{background:#126664;color:white;border:0;border-radius:6px;cursor:pointer}}a{{color:#126664}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}label{{display:block}}img{{max-width:100%;border:1px solid #aaa}}.notice{{padding:12px;background:#fff1ce}}dt{{font-weight:bold}}dd{{margin:0 0 12px}}</style>
-    <h1>{html.escape(title)}</h1>{body}</html>''',status_code=status_code,headers={'Cache-Control':'no-store','Referrer-Policy':'same-origin',
+    <style nonce="{nonce}">
+    *{{box-sizing:border-box}}
+    body{{font:15px/1.55 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f4f7f9;color:#142b38;margin:0;padding:32px 16px}}
+    .wrap{{max-width:720px;margin:0 auto}}
+    .topbar{{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}}
+    .brand{{font-size:13px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:#526571}}
+    h1{{font-size:24px;font-weight:700;margin:4px 0 0;color:#0f232e}}
+    h2{{font-size:16px;font-weight:600;margin:0 0 10px;color:#0f232e}}
+    .card{{background:#fff;border:1px solid #e1e8ed;border-radius:12px;padding:18px 20px;margin-bottom:14px;box-shadow:0 2px 8px rgba(15,35,46,.04)}}
+    .muted{{color:#526571;font-size:14px;margin:4px 0 0}}
+    .row{{display:flex;flex-wrap:wrap;gap:10px;align-items:center}}
+    .between{{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}}
+    .grid2{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:10px}}
+    form{{margin:0}}
+    form.inline{{display:inline-block}}
+    button,input{{font:inherit}}
+    input[type="password"],input[type="text"]{{width:100%;padding:10px 12px;border:1px solid #cbd5dc;border-radius:8px;margin:6px 0 10px}}
+    button{{background:#126664;color:#fff;border:1px solid #126664;border-radius:8px;padding:9px 15px;font-weight:600;cursor:pointer;transition:background .15s ease}}
+    button:hover{{background:#0e5250}}
+    button.sec{{background:#fff;color:#142b38;border-color:#cbd5dc}}
+    button.sec:hover{{background:#f0f4f7}}
+    button.danger{{background:#fff;color:#b42318;border-color:#f3c6c2}}
+    button.danger:hover{{background:#fef3f2}}
+    button.full{{width:100%;text-align:left;display:flex;justify-content:space-between;align-items:center}}
+    a{{color:#126664;text-decoration:none;font-weight:500}}
+    a:hover{{text-decoration:underline}}
+    .pill{{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;letter-spacing:.02em}}
+    .pill.ok{{background:#dff5e6;color:#136f3a}}
+    .pill.warn{{background:#fff4d6;color:#8a5300}}
+    .pill.off{{background:#eef2f5;color:#526571}}
+    .notice{{padding:11px 14px;border-radius:10px;background:#fff6db;border:1px solid #f2dfa0;color:#5c4300;font-size:14px;margin-bottom:14px}}
+    .notice.ok{{background:#e7f7ed;border-color:#b7e4c7;color:#135c32}}
+    .list{{list-style:none;padding:0;margin:0}}
+    .list li{{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 0;border-top:1px solid #eef2f5}}
+    .list li:first-child{{border-top:0;padding-top:0}}
+    .list li:last-child{{padding-bottom:0}}
+    pre{{white-space:pre-wrap;overflow-wrap:anywhere}}
+    label{{display:block;font-weight:500}}
+    img{{max-width:100%;border-radius:8px;border:1px solid #cbd5dc;margin:10px 0}}
+    dt{{font-weight:600;color:#526571;font-size:13px}}
+    dd{{margin:2px 0 10px}}
+    </style>
+    <div class="wrap"><div class="topbar"><div><div class="brand">PPJ myClub MCP</div><h1>{html.escape(title)}</h1></div></div>{body}</div></html>''',status_code=status_code,headers={'Cache-Control':'no-store','Referrer-Policy':'same-origin',
     'Content-Security-Policy':f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",'X-Content-Type-Options':'nosniff'})
 
 
@@ -250,8 +291,13 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
             start_session(request,user=identity('local','local-owner'),client='local-portal',scopes=[],ttl=SESSION_TTL)
             return RedirectResponse('/account',303)
         nonce=secrets.token_urlsafe(16)
-        body=f'''<p>Allow this browser to access the local myClub portal. This link can be used once.</p>
+        body=f'''<div class="card">
+        <span class="pill off">One-time browser link</span>
+        <h2>Sign in to your local myClub portal</h2>
+        <p class="muted">Authorize this browser to manage your myClub connection, write permissions, and AI client setup. This link works once.</p>
+        <div class="row" style="margin-top:16px">
         <form method="post" action="/local/bootstrap">{hidden(request)}<input type="hidden" name="token" id="bootstrap-token"><button>Open local portal</button></form>
+        </div></div>
         <script nonce="{nonce}">const token=location.hash.slice(1);history.replaceState(null,'','/local/bootstrap');document.getElementById('bootstrap-token').value=token;</script>'''
         return page('Local portal sign-in',body,nonce)
 
@@ -261,18 +307,35 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         p=web_actor(request)
         connected=store.connection(p.user_id) is not None
         blocked=store.db.execute('SELECT client FROM blocked_grants WHERE user=?',(p.user_id,)).fetchall()
-        grants=''.join(f'<form method="post" action="/account/restore">{hidden(request)}<input type="hidden" name="client" value="{html.escape(r["client"])}"><button>Allow client {html.escape(r["client"])}</button></form>' for r in blocked)
+        grants=''.join(f'<form class="inline" method="post" action="/account/restore">{hidden(request)}<input type="hidden" name="client" value="{html.escape(r["client"])}"><button class="sec">Allow client {html.escape(r["client"])}</button></form>' for r in blocked)
+        conn_pill='<span class="pill ok">Connected</span>' if connected else '<span class="pill warn">Not connected</span>'
         toggle=('Writing to myClub is <strong>ENABLED</strong>' if runtime.live_writes else 'Writing to myClub is <strong>DISABLED</strong>')
-        writes=f'<form method="post" action="/account/writes">{hidden(request)}<input type="hidden" name="enabled" value="{"false" if runtime.live_writes else "true"}"><button>{"Disable writes" if runtime.live_writes else "Enable writes (local)"}</button></form>'
+        writes_pill='<span class="pill ok">Enabled</span>' if runtime.live_writes else '<span class="pill off">Disabled</span>'
+        writes=f'<form class="inline" method="post" action="/account/writes">{hidden(request)}<input type="hidden" name="enabled" value="{"false" if runtime.live_writes else "true"}"><button class="sec">{"Disable writes" if runtime.live_writes else "Enable writes (local)"}</button></form>'
         pending=store.db.execute("SELECT * FROM operations WHERE user=? AND status='pending' ORDER BY created DESC LIMIT 20",(p.user_id,)).fetchall()
-        rows=''.join(f'<li><a href="/operations/{html.escape(r["id"])}">{html.escape(r["request_key"])}</a> — expires in {max(0,int(r["expires"]-time.time()))}s <form method="post" action="/account/confirm">{hidden(request)}<input type="hidden" name="oid" value="{html.escape(r["id"])}"><button>Confirm now</button></form></li>' for r in pending) or '<li>No pending confirmations</li>'
-        history=''.join(f'<li>{html.escape(r["request_key"])}: {html.escape(r["status"])}</li>' for r in store.db.execute("SELECT * FROM operations WHERE user=? AND status!='pending' ORDER BY created DESC LIMIT 10",(p.user_id,)).fetchall())
+        rows=''.join(f'<li><div><a href="/operations/{html.escape(r["id"])}">{html.escape(r["request_key"])}</a><div class="muted">Expires in {max(0,int(r["expires"]-time.time()))}s</div></div><form class="inline" method="post" action="/account/confirm">{hidden(request)}<input type="hidden" name="oid" value="{html.escape(r["id"])}"><button>Confirm now</button></form></li>' for r in pending) or '<li class="muted">No pending confirmations</li>'
+        history=''.join(f'<li><span>{html.escape(r["request_key"])}</span><span class="pill {"ok" if r["status"]=="succeeded" else "warn" if r["status"]=="unknown" else "off"}">{html.escape(r["status"])}</span></li>' for r in store.db.execute("SELECT * FROM operations WHERE user=? AND status!='pending' ORDER BY created DESC LIMIT 10",(p.user_id,)).fetchall()) or '<li class="muted">No recent operations</li>'
         auto='<p class="notice">Auto-confirm is ON (local dev).</p>' if runtime.auto_confirm else ''
-        setup_notice='<p class="notice">'+html.escape(request.query_params.get('setup_msg',''))+'</p>' if request.query_params.get('setup_msg') else ''
+        setup_notice='<p class="notice ok">'+html.escape(request.query_params.get('setup_msg',''))+'</p>' if request.query_params.get('setup_msg') else ''
         client_setup=''
         if s.mode=='local':
-            client_setup=f'<h2>Connect an AI client</h2><p>One-click setup (then refresh/restart MCP in your client):</p><form method="post" action="/account/setup/antigravity">{hidden(request)}<button>Install for Antigravity</button></form><form method="post" action="/account/setup/claude">{hidden(request)}<button>Install for Claude Desktop</button></form><form method="post" action="/account/setup/cursor">{hidden(request)}<button>Install for Cursor</button></form><form method="post" action="/account/setup/opencode">{hidden(request)}<button>Install for OpenCode</button></form>'
-        return page('Account',f'{setup_notice}<p class="notice">{"DEMO: no real myClub account is used." if s.mode=="demo" else "myClub session stays encrypted on this server. Passwords are not saved."}</p>{auto}<p>Saved connection: {connected}</p><p>{toggle}</p>{writes}<form method="post" action="/account/connect">{hidden(request)}<button>{"Reconnect" if connected else "Connect myClub"}</button></form><form method="post" action="/account/disconnect">{hidden(request)}<button>Disconnect myClub and erase saved session</button></form>{grants}{client_setup}<h2>Pending confirmations</h2><ul>{rows}</ul><h2>Recent</h2><ul>{history}</ul><form method="post" action="/auth/logout">{hidden(request)}<button>Sign out of this portal</button></form>')
+            client_setup=f'''<div class="card"><h2>Connect an AI client</h2><p class="muted">One-click setup, then refresh MCP in your client.</p><div class="grid2">
+            <form method="post" action="/account/setup/antigravity">{hidden(request)}<button class="sec full"><span>Install for Antigravity</span><span class="muted">Cards</span></button></form>
+            <form method="post" action="/account/setup/claude">{hidden(request)}<button class="sec full"><span>Install for Claude Desktop</span><span class="muted">MCP</span></button></form>
+            <form method="post" action="/account/setup/cursor">{hidden(request)}<button class="sec full"><span>Install for Cursor</span><span class="muted">Editor</span></button></form>
+            <form method="post" action="/account/setup/opencode">{hidden(request)}<button class="sec full"><span>Install for OpenCode</span><span class="muted">TUI</span></button></form>
+            </div></div>'''
+        info_banner='DEMO: no real myClub account is used.' if s.mode=='demo' else 'myClub session stays encrypted on this server. Passwords are not saved.'
+        return page('Account',f'''{setup_notice}<p class="notice">{info_banner}</p>{auto}
+        <div class="card"><div class="between"><div><h2>myClub connection</h2><p class="muted">Status: {conn_pill}</p></div><div class="row">
+        <form class="inline" method="post" action="/account/connect">{hidden(request)}<button>{"Reconnect" if connected else "Connect myClub"}</button></form>
+        <form class="inline" method="post" action="/account/disconnect">{hidden(request)}<button class="danger">Disconnect</button></form>
+        </div></div></div>
+        <div class="card"><div class="between"><div><h2>Attendance writes</h2><p class="muted">{toggle} {writes_pill}</p></div><div class="row">{writes}</div></div>{f'<div class="row" style="margin-top:10px">{grants}</div>' if grants else ''}</div>
+        {client_setup}
+        <div class="card"><h2>Pending confirmations</h2><ul class="list">{rows}</ul></div>
+        <div class="card"><h2>Recent</h2><ul class="list">{history}</ul></div>
+        <div class="row"><form class="inline" method="post" action="/auth/logout">{hidden(request)}<button class="sec">Sign out of this portal</button></form></div>''')
 
     async def setup_client(request):
         if s.mode!='local': raise DomainError('Client setup is only available in local mode.')
@@ -357,7 +420,7 @@ def create_app(settings: Settings | None=None,*,adapter_factory=None,verifier_fa
         if s.mode not in ('live','local'): raise DomainError('No real browser is available in demo mode.')
         async with service.lock(p.user_id): await adapter.login_page(p.user_id)
         if s.mode=='local' and s.local_headed_login:
-            return page('Finish local myClub login',f'''<p>A dedicated Chromium window opened on this Mac. Sign in to PPJ myClub there, then return here. Your password is entered directly in myClub; this portal does not collect it.</p><form method="post" action="/connection/finish">{hidden(request)}<button>Finish — I have signed in</button></form><form method="post" action="/connection/cancel">{hidden(request)}<button>Cancel login</button></form>''')
+            return page('Finish local myClub login',f'''<div class="card"><span class="pill ok">Browser window open</span><h2>Sign in to PPJ myClub</h2><p class="muted">A dedicated Chromium window opened on your machine. Sign in to PPJ myClub there, then return here and click Finish. Your password is entered directly in myClub and is never collected by this portal.</p><div class="row" style="margin-top:16px"><form class="inline" method="post" action="/connection/finish">{hidden(request)}<button>Finish — I have signed in</button></form><form class="inline" method="post" action="/connection/cancel">{hidden(request)}<button class="sec">Cancel login</button></form></div></div>''')
         nonce=secrets.token_urlsafe(16)
         body=f'''<p>Remote server browser. Click the image to focus a field, enter its value below, then send it. Finish only after myClub shows the signed-in account. This window expires after 10 minutes.</p>
         <img id="screen" src="/connection/screenshot" alt="myClub remote login browser">
